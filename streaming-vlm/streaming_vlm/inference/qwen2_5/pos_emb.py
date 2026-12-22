@@ -76,6 +76,8 @@ def get_rope_index(
                 
                 # —— Count number of images/videos in this sample ——
                 vision_start_indices = torch.argwhere(input_ids == vision_start_token_id).squeeze(1)
+                if vision_start_indices.numel() and int(vision_start_indices[-1]) + 1 == len(input_ids):
+                    raise ValueError("Vision start at the end of the sequence has no placeholder")
                 vision_tokens        = input_ids[vision_start_indices + 1]          # Actual vision tokens follow immediately after start_token
                 image_nums           = (vision_tokens == image_token_id).sum()
                 video_nums           = (vision_tokens == video_token_id).sum()
@@ -153,6 +155,11 @@ def get_rope_index(
 
                 mrope_position_deltas.append(llm_positions.max() + 1 - len(total_input_ids[i]))
             
+            # A stale leading grid has the same placeholder ID as the current
+            # video. Never silently accept a different number of grids/blocks.
+            if image_index != (len(image_grid_thw) if image_grid_thw is not None else 0) or \
+                    video_index != (len(video_grid_thw) if video_grid_thw is not None else 0):
+                raise ValueError("Retained vision blocks and RoPE grids disagree")
             # (B, 1)
             mrope_position_deltas = torch.tensor(mrope_position_deltas, device=input_ids.device).unsqueeze(1)
             return position_ids, mrope_position_deltas

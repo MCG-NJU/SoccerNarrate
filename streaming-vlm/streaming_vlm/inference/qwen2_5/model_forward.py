@@ -1,4 +1,5 @@
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLModelOutputWithPast,Qwen2_5_VLCausalLMOutputWithPast
+from transformers.models.qwen2_vl.modeling_qwen2_vl import Qwen2VLModelOutputWithPast, Qwen2VLCausalLMOutputWithPast
 from typing import Optional, List, Tuple, Union
 import torch
 from streaming_vlm.inference.streaming_args import StreamingArgs
@@ -40,6 +41,7 @@ def model_forward(
         return_dict: Optional[bool] = None,
         pixel_values: Optional[torch.Tensor] = None,
         pixel_values_videos: Optional[torch.FloatTensor] = None,
+        video_embeds: Optional[torch.Tensor] = None,
         image_grid_thw: Optional[torch.LongTensor] = None,
         video_grid_thw: Optional[torch.LongTensor] = None,
         rope_deltas: Optional[torch.LongTensor] = None,
@@ -59,6 +61,8 @@ def model_forward(
         # ---------- Images ----------
         if pixel_values is not None:
             image_embeds = self.get_image_features(pixel_values, image_grid_thw)
+            if isinstance(image_embeds, (tuple, list)):
+                image_embeds = torch.cat(image_embeds)
             n_image_tokens = (input_ids == self.config.image_token_id).sum().item()
             n_image_features = image_embeds.shape[0]
             if n_image_tokens != n_image_features:
@@ -75,8 +79,13 @@ def model_forward(
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
 
         # ---------- Videos ----------
+        if pixel_values_videos is not None and video_embeds is not None:
+            raise ValueError("Supply video pixels or their encoded features, not both")
         if pixel_values_videos is not None:
             video_embeds = self.get_video_features(pixel_values_videos, video_grid_thw)
+            if isinstance(video_embeds, (tuple, list)):
+                video_embeds = torch.cat(video_embeds)
+        if video_embeds is not None:
             n_video_tokens = (input_ids == self.config.video_token_id).sum().item()
             n_video_features = video_embeds.shape[0]
             if n_video_tokens != n_video_features:
@@ -96,61 +105,33 @@ def model_forward(
             attention_mask = attention_mask.to(inputs_embeds.device)
 
     # RoPE index calculation (modified implementation)
+    if streaming_args is None:
+        streaming_args = StreamingArgs("append")
     ROPE_FUNC = get_1d_rope_index if streaming_args.all_text else self.get_rope_index
 
-    if streaming_args is None or streaming_args.pos_mode == "shrink":
+    if streaming_args.pos_mode == "shrink":
         # The streaming_args.input_ids here is the complete input_ids
         position_ids, rope_deltas = ROPE_FUNC(
             streaming_args.input_ids,
-            None,
+            getattr(streaming_args, "image_grid_thw", None),
             streaming_args.video_grid_thw,
             streaming_args.second_per_grid_ts,
-            torch.ones_like(streaming_args.input_ids, dtype=torch.bool,device=input_ids.device),
+            attention_mask,
         )
-        past_key_values.update_position_ids(position_ids)
+        if past_key_values is not None:
+            past_key_values.update_position_ids(position_ids)
 
     elif streaming_args.pos_mode == "append":
-        if position_ids is None and (attention_mask is None or attention_mask.ndim == 2):
-            if (
-                (cache_position is not None and cache_position[0] == 0)
-                or self.rope_deltas is None
-                or (past_key_values is None or past_key_values.get_seq_length() == 0)
-            ):      
-                # prefill
-                position_ids, rope_deltas = ROPE_FUNC(
-                    input_ids,
-                    image_grid_thw,
-                    video_grid_thw,
-                    second_per_grid_ts,
-                    attention_mask,
-                )
-                self.rope_deltas = rope_deltas
-            elif input_ids.shape[1] != 1:
-                # chunk prefill
-                if attention_mask.shape[1]!=input_ids.shape[1]:
-                    attention_mask = attention_mask[:, -input_ids.shape[1]:]
-
-                position_ids, rope_deltas = ROPE_FUNC(input_ids,image_grid_thw,video_grid_thw,second_per_grid_ts,attention_mask)
-                
-                offset = streaming_args.last_cache_position + 1
-                position_ids = position_ids.clone()
-                position_ids += offset
-            else:
-                # decode
-                batch_size, seq_length, _ = inputs_embeds.shape
-                delta = (
-                    (cache_position[0] + self.rope_deltas).to(inputs_embeds.device)
-                    if cache_position is not None
-                    else 0
-                ) # delta = absolute position + rope_deltas 
-                position_ids = torch.arange(seq_length, device=inputs_embeds.device)
-                position_ids = position_ids.view(1, -1).expand(batch_size, -1)
-                if cache_position is not None:
-                    # Repeat along batch size dimension until shape matches
-                    delta = delta.repeat_interleave(batch_size // delta.shape[0], dim=0)
-                position_ids = position_ids.add(streaming_args.last_cache_position+1).unsqueeze(0).expand(3, -1, -1)
-
-        streaming_args.last_cache_position = position_ids[0,:,-1].item() # Time axis, position id of the last token
+        if position_ids is None:
+            # RoPE sees the newly arrived slice; attention must retain the full
+            # key padding mask (especially for an eager/non-square prefill).
+            q_len = inputs_embeds.shape[1]
+            local_mask = attention_mask[:, -q_len:] if attention_mask is not None else None
+            position_ids, self.rope_deltas = ROPE_FUNC(input_ids, image_grid_thw, video_grid_thw,
+                                                       second_per_grid_ts, local_mask)
+            if past_key_values is not None and past_key_values.get_seq_length():
+                position_ids = position_ids + streaming_args.last_cache_position + 1
+        streaming_args.last_cache_position = position_ids[0, :, -1].view(1, -1, 1)
 
     outputs = self.language_model(
             input_ids=None,
@@ -166,7 +147,8 @@ def model_forward(
             cache_position=cache_position,
         )
 
-    output = Qwen2_5_VLModelOutputWithPast(
+    output_type = Qwen2VLModelOutputWithPast if self.config.model_type == "qwen2_vl" else Qwen2_5_VLModelOutputWithPast
+    output = output_type(
         last_hidden_state=outputs.last_hidden_state,
         past_key_values=outputs.past_key_values,
         hidden_states=outputs.hidden_states,
@@ -232,6 +214,8 @@ def qwen2_5_vl_forward(
         return_dict: Optional[bool] = None,
         pixel_values: Optional[torch.Tensor] = None,
         pixel_values_videos: Optional[torch.FloatTensor] = None,
+        video_embeds: Optional[torch.Tensor] = None,
+        logits_to_keep: Union[int, torch.Tensor] = 0,
         image_grid_thw: Optional[torch.LongTensor] = None,
         video_grid_thw: Optional[torch.LongTensor] = None,
         rope_deltas: Optional[torch.LongTensor] = None,
@@ -298,6 +282,7 @@ def qwen2_5_vl_forward(
             input_ids=input_ids,
             pixel_values=pixel_values,
             pixel_values_videos=pixel_values_videos,
+            video_embeds=video_embeds,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
             second_per_grid_ts=second_per_grid_ts,
@@ -314,7 +299,8 @@ def qwen2_5_vl_forward(
         )
 
         hidden_states = outputs[0]
-        logits = self.lm_head(hidden_states)
+        indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        logits = self.lm_head(hidden_states[:, indices, :])
 
         loss = None
         if labels is not None:
@@ -324,7 +310,8 @@ def qwen2_5_vl_forward(
             output = (logits,) + outputs[1:]
             return (loss,) + output if loss is not None else output
 
-        return Qwen2_5_VLCausalLMOutputWithPast(
+        output_type = Qwen2VLCausalLMOutputWithPast if self.config.model_type == "qwen2_vl" else Qwen2_5_VLCausalLMOutputWithPast
+        return output_type(
             loss=loss,
             logits=logits,
             past_key_values=outputs.past_key_values,

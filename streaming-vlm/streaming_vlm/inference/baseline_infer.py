@@ -244,6 +244,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--text_sliding_window", type=int, default=512)
     parser.add_argument("--temperature", type=float, default=0.9)
     parser.add_argument("--repetition_penalty", type=float, default=1.05)
+    parser.add_argument("--repetition_penalty_scope", choices=("turn", "prompt"), default="turn")
     parser.add_argument("--duration", type=float, default=6000.0)
     parser.add_argument("--skip_first_chunk", type=int, default=0)
     parser.add_argument("--pos_mode", type=str, default="shrink", choices=["append", "shrink"])
@@ -344,6 +345,7 @@ def main() -> int:
                 duration=effective_duration_s,
                 query=_pick_query_for_job(args.query, args.query_seed, j),
                 repetition_penalty=args.repetition_penalty,
+                repetition_penalty_scope=args.repetition_penalty_scope,
                 quiet=args.quiet,
                 emit_json=False,
             )

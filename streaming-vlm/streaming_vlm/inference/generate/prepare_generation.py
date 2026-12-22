@@ -23,12 +23,10 @@ def prepare_multiturn_multimodal_inputs_for_generation(
 ):
 
     model_inputs = {}
-    supports_cache_class = getattr(self, "_supports_cache_class", False)
-    if supports_cache_class:
-        model_inputs["cache_position"] = cache_position
-    elif cache_position is None:
-        past_length = past_key_values[0][0].shape[2] if past_key_values is not None else 0
+    if cache_position is None:
+        past_length = past_key_values.get_seq_length() if past_key_values is not None else 0
         cache_position = torch.arange(past_length, input_ids.shape[1], dtype=torch.long, device=input_ids.device)
+    model_inputs["cache_position"] = cache_position
 
     if past_key_values is not None:
         model_inputs["past_key_values"] = past_key_values
@@ -135,20 +133,25 @@ def prepare_multiturn_multimodal_inputs_for_generation(
     model_inputs["position_ids"] = None
     cache_pos = model_inputs.get("cache_position", None)
     # Drop visual inputs only when cache positions exist and this is not the first step; keep placeholders aligned with feature sources
-    has_video_tokens = (model_inputs["input_ids"] == getattr(self.config, "video_token_id", -1)).any()
-    has_image_tokens = (model_inputs["input_ids"] == getattr(self.config, "image_token_id", -1)).any()
+    ids = model_inputs["input_ids"]
+    has_video_tokens = ids is None or (ids == getattr(self.config, "video_token_id", -1)).any()
+    has_image_tokens = ids is None or (ids == getattr(self.config, "image_token_id", -1)).any()
 
     # Remove pixel_values when there is no image placeholder to avoid matching empty placeholders
     if not has_image_tokens:
         model_inputs["pixel_values"] = None
+        model_inputs["image_grid_thw"] = None
 
     # If there is no video placeholder but an image placeholder exists, treat video features as image features; otherwise remove video features
     if not has_video_tokens:
+        if "video_embeds" in model_inputs:
+            model_inputs["video_embeds"] = None
         if has_image_tokens and model_inputs.get("pixel_values_videos", None) is not None and model_inputs["pixel_values"] is None:
             model_inputs["pixel_values"] = model_inputs.pop("pixel_values_videos")
         else:
             model_inputs["pixel_values_videos"] = None
             model_inputs["second_per_grid_ts"] = None
+        model_inputs["video_grid_thw"] = None
 
     if cache_pos is not None and cache_pos.numel() > 0 and cache_pos[0] != 0:
         # Clear visual features after the first step when no visual placeholders remain

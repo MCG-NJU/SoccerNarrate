@@ -16,10 +16,11 @@ from torch.utils.data import Dataset
 from torchvision.transforms.functional import pil_to_tensor
 from transformers import AutoProcessor, logging, set_seed
 
-from livecc_utils import _read_video_decord_plus, _spatial_resize_video
+from streaming_vlm.livecc_utils import _read_video_decord_plus, _spatial_resize_video
 from qwen_vl_utils.vision_process import FPS, process_vision_info, smart_nframes
+from streaming_vlm.data.text_stream import get_phrase_before_timestamp
 from streaming_vlm.utils.get_qwen_range import get_qwen_range, set_token_id_map
-from streaming_vlm.utils.text_window_utils import compute_middle_truncation
+from streaming_vlm.utils.text_window_utils import truncate_previous_text
 
 VIDEO_TOTAL_PIXELS = int(os.environ.get("VIDEO_TOTAL_PIXELS", 128 * 640 * 360))  # decrease this for efficiency
 VIDEO_MIN_PIXELS = int(os.environ.get("VIDEO_MIN_PIXELS", 100 * 28 * 28))  # follow qwen2vl paper
@@ -76,41 +77,6 @@ def bytes_to_pil(image_bytes):
     return image.convert("RGB")
 
 
-def get_phrase_before_timestamp(text_stream, timestamp, start_from: int = 0):
-    """From a word stream with timestamps, extract the phrase consisting of all words whose end time is before timestamp."""
-    if not text_stream or len(text_stream) == 0:
-        return "", 0, None
-    if start_from < 0:
-        start_from = 0
-    if start_from >= len(text_stream):
-        return "", len(text_stream), None
-
-    phrase = ""
-    last_category = None
-    actual_i = start_from
-    for i, item in enumerate(text_stream[start_from:]):
-        if not isinstance(item, (list, tuple)) or len(item) < 3:
-            continue
-        # Support both old and new formats: [ws, we, word, category] or [ws, we, word]
-        if len(item) >= 4:
-            ws, we, word, category = item[0], item[1], item[2], item[3]
-        else:
-            ws, we, word = item[0], item[1], item[2]
-            category = None
-
-        if timestamp >= we:
-            phrase += " " + str(word).strip()
-            if category is not None:
-                last_category = category
-            actual_i = i + start_from
-            if i == len(text_stream[start_from:]) - 1:
-                actual_i += 1
-                break
-        else:
-            break
-    return phrase.strip(), actual_i, last_category
-
-
 class LMMDataset(Dataset):
     """PyTorch dataset for Qwen-style multimodal chat models (Qwen3-VL-first)."""
 
@@ -159,21 +125,8 @@ class LMMDataset(Dataset):
         tok = processor.tokenizer
         set_token_id_map(tok)
 
-        self.im_start_id = tok("<|im_start|>", add_special_tokens=False).input_ids
-        self.assistant_id = tok("assistant", add_special_tokens=False).input_ids
-        self.newline_id = tok("\n", add_special_tokens=False).input_ids
-        self.im_end_id = tok("<|im_end|>", add_special_tokens=False).input_ids
-
-        # template_ids = tok("<|im_start|>assistant\n<|im_end|>", add_special_tokens=False).input_ids
-        # if len(template_ids) >= 4:
-        #     self.im_start_id, self.assistant_id, self.newline_id, self.im_end_id = template_ids[:4]
-        # else:
-        #     from streaming_vlm.utils.get_qwen_range import TOKEN_IDS
-
-        #     self.im_start_id = TOKEN_IDS["<|im_start|>"]
-        #     self.assistant_id = TOKEN_IDS["assistant"]
-        #     self.newline_id = TOKEN_IDS["\n"]
-        #     self.im_end_id = TOKEN_IDS["<|im_end|>"]
+        self.im_start_id, self.assistant_id, self.newline_id, self.im_end_id = tok(
+            "<|im_start|>assistant\n<|im_end|>", add_special_tokens=False).input_ids
 
         self.assistant_start_bias = len(tok("<|im_start|>assistant\n", add_special_tokens=False).input_ids) # 3
         self.get_range = functools.partial(get_qwen_range, strict=False)
@@ -285,7 +238,7 @@ class LMMDataset(Dataset):
             {"type": "text", "text": f"Time={start_timestamp:.1f}-{end_timestamp:.1f}s{question}"},
             {"type": "video", "video": clip[: self.initial_fps_frames]},
         ]
-        assistant_content = [{"type": "text", "text": answer + "\n" + phrase + " ..."}]
+        assistant_content = [{"type": "text", "text": (answer + "\n" if answer else "") + phrase + " ..."}]
         conversation = [
             {"role": "user", "content": user_content},
             {"role": "assistant", "content": assistant_content},
@@ -327,7 +280,7 @@ class LMMDataset(Dataset):
                 {"type": "text", "text": f"Time={start_timestamp:.1f}-{end_timestamp:.1f}s {question}"},
                 {"type": "video", "video": frames},
             ]
-            assistant_content = [{"type": "text", "text": answer + "\n" + phrase + " ..."}]
+            assistant_content = [{"type": "text", "text": (answer + "\n" if answer else "") + phrase + " ..."}]
 
             conversation.extend(
                 [
@@ -460,34 +413,8 @@ class LMMDataset(Dataset):
             processor_kwargs["videos_kwargs"] = videos_kwargs
         inputs = self.processor(**processor_kwargs)
 
-        if previous_text and (self.text_sink != 0 or self.text_sliding_window != 0):
-            prev_range = self.get_range(inputs.input_ids, "previous text", 0, contain_lf=True)
-            if prev_range is not None:
-                previous_text_start_idx, previous_text_end_idx = prev_range
-                trunc = compute_middle_truncation(
-                    input_ids=inputs.input_ids,
-                    body_start=previous_text_start_idx,
-                    body_end=previous_text_end_idx,
-                    keep_left=self.text_sink,
-                    keep_right=self.text_sliding_window,
-                    tokenizer=getattr(self.processor, "tokenizer", None),
-                    align_right_boundary=True,
-                )
-                truncate_start = trunc["cut_start"]
-                truncate_end = trunc["cut_end"]
-                if truncate_start is not None and truncate_end is not None:
-                    inputs["input_ids"] = torch.cat(
-                        [inputs.input_ids[:, :truncate_start], inputs.input_ids[:, truncate_end + 1 :]],
-                        dim=1,
-                    ).contiguous()
-                    if "attention_mask" in inputs:
-                        inputs["attention_mask"] = torch.cat(
-                            [
-                                inputs.attention_mask[:, :truncate_start],
-                                inputs.attention_mask[:, truncate_end + 1 :],
-                            ],
-                            dim=1,
-                        ).contiguous()
+        if previous_text:
+            truncate_previous_text(inputs, self.processor.tokenizer, self.text_sink, self.text_sliding_window)
 
         input_ids = inputs.input_ids
         labels = torch.full_like(input_ids, fill_value=-100, dtype=input_ids.dtype)

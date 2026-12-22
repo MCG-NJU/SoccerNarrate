@@ -71,13 +71,13 @@ if __name__ == "__main__":
     time_results, token_decoded_nums =[], []
     for i in range(0, duration, chunk):
         args.skip_first_chunk = i
-        time_result, token_decoded_num = streaming_inference(**args.__dict__, **config_used, duration=chunk, time_test=True, quiet=False)
+        time_result = streaming_inference(**args.__dict__, **config_used, duration=chunk, time_test=True, quiet=False)
         
         import gc, torch; torch.cuda.synchronize()
         gc.collect()
         torch.cuda.empty_cache(); torch.cuda.ipc_collect()
         time_results.extend(time_result)
-        token_decoded_nums.extend(token_decoded_num)
+        token_decoded_nums.extend(row["decoded_tokens"] for row in time_result)
     
     def _safe(s: str) -> str:
         return s.replace("/", "_").replace("\\", "_").replace(" ", "_")

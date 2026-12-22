@@ -24,15 +24,19 @@ export DATASET_PATH="$(pwd)/../data"
 export PRETRAINED_MODEL_NAME_OR_PATH="/path/to/sft/checkpoint"
 export REF_MODEL_NAME_OR_PATH="/path/to/reference/checkpoint"  # optional
 export BETA=0.1
-export LENGTH_NORM=True
+export LENGTH_NORM=False
+export NLL_WEIGHT=0.5
+export LEARNING_RATE=1e-6
 bash tools/multi_nodes_dpo.sh
 ```
 
-The launcher calls `tools/dpo.sh`, which runs `train_dpo.py` with DeepSpeed ZeRO-3 by default. For multi-node training, edit the `IP_LIST` array in `tools/multi_nodes_dpo.sh`.
+The launcher calls `tools/dpo.sh`, which can also be run directly on one node. Both use `scripts/zero3.json` by default; set `DEEPSPEED_CONFIG` to use another config. For multi-node training, edit the `IP_LIST` array in `tools/multi_nodes_dpo.sh` and use a shared output directory. Training publishes the model and processor together in `<output_dir>/final/`. ZeRO-3 must gather model weights on save.
 
 ## Useful Options
 
 - `BETA`: DPO temperature coefficient.
-- `LENGTH_NORM`: normalize log probabilities by supervised token count.
+- `LENGTH_NORM` (default `False`): the DPO margin uses summed log probabilities. Set to `True` to normalize each branch by its supervised token count.
+- `NLL_WEIGHT` (default `0.5`): `loss = dpo_loss + NLL_WEIGHT * nll_loss`. The anchor is the batch mean of each chosen response's negative mean token log probability (including supervised EOS), independent of `LENGTH_NORM`. Set to `0` for plain DPO.
+- `FORCE_QWENVL_VIDEO_READER=cached_torchcodec` (optional): reuse the last movie's frame index per data-loader worker. Requires TorchCodec; otherwise the default reader is unchanged.
 - `INCLUDE_PREFIX_VIDEO`: include or skip prefix video seconds in the visual context.
 - `TEXT_SINK` and `TEXT_SLIDING_WINDOW`: control previous-text truncation.

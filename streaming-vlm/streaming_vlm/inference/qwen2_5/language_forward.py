@@ -136,9 +136,9 @@ def streaming_text_eager_attn_forward(
         attn_weights = nn.functional.dropout(attn_weights, p=self.attention_dropout, training=self.training)
         attn_output = torch.matmul(attn_weights, value_states)
 
-        if attn_output.size() != (bsz, self.num_heads, q_len, self.head_dim):
+        if attn_output.size() != (bsz, query_states.shape[1], q_len, self.head_dim):
             raise ValueError(
-                f"`attn_output` should be of size {(bsz, self.num_heads, q_len, self.head_dim)}, but is"
+                f"`attn_output` should be of size {(bsz, query_states.shape[1], q_len, self.head_dim)}, but is"
                 f" {attn_output.size()}"
             )
 
@@ -255,7 +255,7 @@ def streaming_text_flash_attn_forward(
             query_states,
             key_states,
             value_states,
-            None, # Modified here
+            attention_mask,
             q_len,
             dropout=dropout_rate,
             sliding_window=sliding_window,
@@ -338,71 +338,18 @@ def _update_causal_mask(
             if attention_mask is not None and 0.0 in attention_mask:
                 return attention_mask
             return None
-        if self.config._attn_implementation == "flex_attention":
-            if isinstance(attention_mask, torch.Tensor):
-                attention_mask = make_flex_block_causal_mask(attention_mask)
-            return attention_mask
-
-        # For SDPA, when possible, we will rely on its `is_causal` argument instead of its `attn_mask` argument, in
-        # order to dispatch on Flash Attention 2. This feature is not compatible with static cache, as SDPA will fail
-        # to infer the attention mask.
-        past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
-        using_static_cache = isinstance(past_key_values, StaticCache)
-        using_sliding_window_cache = isinstance(past_key_values, SlidingWindowCache)
-
-        # When output attentions is True, sdpa implementation's forward method calls the eager implementation's forward
-        if (
-            not consider_as_flash_attn
-            and not (using_static_cache or using_sliding_window_cache)
-            and not output_attentions
-        ):
-            if AttentionMaskConverter._ignore_causal_mask_sdpa(
-                attention_mask,
-                inputs_embeds=input_tensor,
-                past_key_values_length=past_seen_tokens,
-                sliding_window=self.config.sliding_window,
-                is_training=self.training,
-            ):
-                return None
-
-        dtype = input_tensor.dtype
-        min_dtype = torch.finfo(dtype).min
-        sequence_length = input_tensor.shape[1]
-        # SlidingWindowCache or StaticCache
-        if using_sliding_window_cache or using_static_cache:
-            target_length = past_key_values.get_max_cache_shape()
-        # StreamingCache or no cache
-        else:
-            target_length = (
-                attention_mask.shape[-1]
-                if isinstance(attention_mask, torch.Tensor)
-                else past_seen_tokens + sequence_length + 1
-            )
-
-        # In case the provided `attention` mask is 2D, we generate a causal mask here (4D).
-        causal_mask = self._prepare_4d_causal_attention_mask_with_cache_position(
-            attention_mask,
-            sequence_length=sequence_length,
-            target_length=target_length,
-            dtype=dtype,
-            cache_position=cache_position,
-            batch_size=input_tensor.shape[0],
-            config=self.config,
-            past_key_values=past_key_values,
-        )
-
-        if (
-            not consider_as_flash_attn
-            and attention_mask is not None
-            and attention_mask.device.type in ["cuda", "xpu", "npu"]
-            and not output_attentions
-        ):
-            # Attend to all tokens in fully masked rows in the causal_mask, for example the relevant first rows when
-            # using left padding. This is required by F.scaled_dot_product_attention memory-efficient attention path.
-            # Details: https://github.com/pytorch/pytorch/issues/110213
-            causal_mask = AttentionMaskConverter._unmask_unattended(causal_mask, min_dtype)
-
-        return causal_mask
+        # Eager attention needs a real lower-right-aligned additive mask even
+        # for an unpadded prefill. HF's SDPA mask elision is not valid here.
+        past = past_key_values.get_seq_length() if past_key_values is not None else 0
+        n = past + input_tensor.shape[1]
+        if attention_mask is not None and attention_mask.ndim == 4:
+            return attention_mask[..., :n]
+        keys = torch.arange(n, device=input_tensor.device)
+        allowed = keys[None, None, None, :] <= cache_position[None, None, :, None]
+        if attention_mask is not None:
+            allowed = allowed & attention_mask[:, None, None, :n].bool()
+        return torch.zeros(allowed.shape, dtype=input_tensor.dtype, device=input_tensor.device).masked_fill_(
+            ~allowed, torch.finfo(input_tensor.dtype).min)
 
 def streaming_language_model_forward(
     self,
@@ -513,10 +460,6 @@ def streaming_language_model_forward(
         all_hidden_states += (hidden_states,)
 
     next_cache = next_decoder_cache if use_cache else None
-
-    if streaming_args.pos_mode == "shrink":
-        # For each generated token, need to pad input_ids, otherwise position embedding and kv cache lengths will be inconsistent
-        streaming_args.input_ids = F.pad(streaming_args.input_ids, (0, 1), 'constant', 0)
 
     if not return_dict:
         return tuple(v for v in [hidden_states, next_cache, all_hidden_states, all_self_attns] if v is not None)

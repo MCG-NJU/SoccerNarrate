@@ -1,7 +1,7 @@
 
 from transformers import logging
 
-import torch
+import inspect
 from transformers.trainer import _is_peft_model
 from transformers.trainer import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 from deepspeed import get_accelerator
@@ -23,8 +23,14 @@ def compute_loss_logging_labels(self, model, inputs, return_outputs=False, num_i
         if num_items_in_batch is not None:
             loss_kwargs["num_items_in_batch"] = num_items_in_batch
         inputs = {**inputs, **loss_kwargs}
-    label_num = torch.where(inputs['labels'] != -100,1,0).sum().item()
-    input_len = inputs['input_ids'].shape[1]
+    if (not model.training and self.args.prediction_loss_only and self.args.use_liger_kernel
+            and "labels" in inputs
+            and self.model.forward.__module__ == "liger_kernel.transformers.model.qwen2_5_vl"
+            and "skip_logits" in inspect.signature(self.model.forward).parameters):
+        # Liger 0.8 defaults to materializing full eval logits and drops the global
+        # num_items_in_batch denominator in that branch. Use the same fused CE as
+        # training for loss-only evaluation; never suppress logits for prediction.
+        inputs = {**inputs, "skip_logits": True, "use_cache": False}
     outputs = model(**inputs)
     
     # Save past state if it exists
@@ -61,31 +67,10 @@ def compute_loss_logging_labels(self, model, inputs, return_outputs=False, num_i
     ):
         loss *= self.accelerator.num_processes
 
-    # Clean unnecessary output fields to free memory
-    # When outputs do not need to be returned, clean unnecessary output fields
+    # ModelOutput forbids item deletion (including Liger's fused-loss output).
+    # The loss already owns its graph; release our output reference as a whole.
     if not return_outputs:
-        # Clean unnecessary fields from outputs, such as hidden_states, attentions, and logits
-        # Keep only the required fields: loss and past_state
-        if isinstance(outputs, dict):
-            # Keys to keep: loss and the key corresponding to past_index
-            keys_to_keep = set()
-            if 'loss' in outputs:
-                keys_to_keep.add('loss')
-            # past_index is usually an integer index; for dict outputs, check whether a matching key exists
-            # Usually outputs is a ModelOutput and past_index is an integer index, so it is not present as a key
-            # Keep only loss here
-            
-            # Delete unnecessary keys such as hidden_states, attentions, and logits
-            # Note: logits can be large and usually do not need to be kept
-            keys_to_remove = []
-            for key in outputs.keys():
-                if key not in keys_to_keep:
-                    keys_to_remove.append(key)
-            
-            for key in keys_to_remove:
-                del outputs[key]
-        # Tuple outputs cannot have elements deleted directly
-        # For safety, do not handle tuple outputs here
+        outputs = None
     
     # Periodically clear the CUDA cache to reduce memory pressure
     # This helps reduce PyTorch allocator cache flush warnings

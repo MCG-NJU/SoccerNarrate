@@ -24,16 +24,17 @@ text_sink=${TEXT_SINK:-512}
 TEXT_SLIDING_WINDOW=${TEXT_SLIDING_WINDOW:-512}
 
 export LMM_DPO_VISION_DTYPE=bf16
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True,max_split_size_mb:512
 export MODEL_NAME=${MODEL_NAME:-"qwen2_5_vl"}
-export LEARNING_RATE=${LEARNING_RATE:-1e-5}   # can be overridden externally
+export LEARNING_RATE=${LEARNING_RATE:-1e-6}
 export BETA=${BETA:-0.1}
 export LENGTH_NORM=${LENGTH_NORM:-False}
+export NLL_WEIGHT=${NLL_WEIGHT:-0.5}
 export INCLUDE_PREFIX_VIDEO=${INCLUDE_PREFIX_VIDEO:-True}
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROJECT_DIR=$(cd "${SCRIPT_DIR}/.." && pwd)
 REPO_ROOT=$(cd "${PROJECT_DIR}/.." && pwd)
+DEEPSPEED_CONFIG=${DEEPSPEED_CONFIG:-"${PROJECT_DIR}/scripts/zero3.json"}
 export DATASET_PATH=${DATASET_PATH:-"${REPO_ROOT}/data"}
 cd "${PROJECT_DIR}"
 
@@ -44,7 +45,7 @@ model_name=${PRETRAINED_MODEL_NAME_OR_PATH:-"mit-han-lab/StreamingVLM"}
 ########################################################
 
 timestamp=$(date +%Y%m%d_%H%M%S)
-export RUN_NAME="${MODEL_NAME}_dpo_beta${BETA}_lr${LEARNING_RATE}_${timestamp}"
+export RUN_NAME="${RUN_NAME:-${MODEL_NAME}_dpo_beta${BETA}_lr${LEARNING_RATE}_${timestamp}}"
 export OUTPUT_DIR=${OUTPUT_DIR:-"./checkpoints"} # no / at the end
 
 read -r -a TRAIN_DATASET_NAMES <<< "${TRAIN_DATASET_NAMES:-dpo_cross_event_15s.jsonl}"
@@ -72,12 +73,15 @@ echo "OUTPUT_DIR:       ${OUTPUT_DIR}"
 echo "LEARNING_RATE:    ${LEARNING_RATE}"
 echo "BETA:             ${BETA}"
 echo "LENGTH_NORM:      ${LENGTH_NORM}"
+echo "NLL_WEIGHT:       ${NLL_WEIGHT}"
+echo "DEEPSPEED_CONFIG: ${DEEPSPEED_CONFIG}"
 echo "=========================================="
 echo ""
 
 extra_dpo_args=(
     --beta "${BETA}"
     --length_norm "${LENGTH_NORM}"
+    --nll_weight "${NLL_WEIGHT}"
     --include_prefix_video "${INCLUDE_PREFIX_VIDEO}"
 )
 if [[ -n "${REF_MODEL_NAME_OR_PATH:-}" ]]; then
@@ -92,7 +96,7 @@ TOKENIZERS_PARALLELISM=false torchrun \
     --master_addr=${MASTER_ADDR} \
     --master_port=${MASTER_PORT} \
     train_dpo.py \
-    --deepspeed "${PROJECT_DIR}/scripts/zero3.json" \
+    --deepspeed "${DEEPSPEED_CONFIG}" \
     --overwrite_output_dir True  \
     --output_dir "${OUTPUT_DIR}/${RUN_NAME}" \
     --run_name "${RUN_NAME}" \

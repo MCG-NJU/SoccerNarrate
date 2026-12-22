@@ -4,6 +4,8 @@ import torch
 from transformers.generation.utils import *
 from transformers.generation.utils import GenerateOutput
 from streaming_vlm.inference.generate.streaming_cache import StreamingCache
+from transformers.generation.logits_process import RepetitionPenaltyLogitsProcessor
+from streaming_vlm.inference.streaming_args import StreamingArgs
 
 def _sample(
         self,
@@ -51,7 +53,8 @@ def _sample(
             is_prefill = True
 
         while self._has_unfinished_sequences(this_peer_finished, synced_gpus, device=input_ids.device):
-
+            if model_kwargs["streaming_args"].pos_mode == "shrink":
+                model_kwargs["streaming_args"].input_ids = input_ids
             model_inputs = self.prepare_inputs_for_generation(input_ids, **model_kwargs)
             model_inputs.update({"output_attentions": output_attentions} if output_attentions else {})
             model_inputs.update({"output_hidden_states": output_hidden_states} if output_hidden_states else {})
@@ -147,6 +150,9 @@ def streaming_generate(
     # 1. Handle `generation_config` and kwargs that might update it, and validate the `.generate()` call
     tokenizer = kwargs.pop("tokenizer", None)
     assistant_tokenizer = kwargs.pop("assistant_tokenizer", None)
+    scope = kwargs.pop("repetition_penalty_scope", "turn")
+    if scope not in ("turn", "prompt"):
+        raise ValueError("repetition_penalty_scope must be 'turn' or 'prompt'")
 
     generation_config, model_kwargs = self._prepare_generation_config(
         generation_config, use_model_defaults, **kwargs
@@ -207,8 +213,13 @@ def streaming_generate(
         input_ids_length=input_ids_length,
     )
 
-    # if self._supports_logits_to_keep() and "logits_to_keep" not in model_kwargs:
-    #     model_kwargs["logits_to_keep"] = 1
+    if self._supports_logits_to_keep() and "logits_to_keep" not in model_kwargs:
+        model_kwargs["logits_to_keep"] = 1
+    if model_kwargs.get("streaming_args") is None:
+        args = StreamingArgs("shrink")
+        for key in ("image_grid_thw", "video_grid_thw", "second_per_grid_ts"):
+            setattr(args, key, model_kwargs.get(key))
+        model_kwargs["streaming_args"] = args
 
     self._validate_generated_length(generation_config, input_ids_length, has_default_max_length)
 
@@ -223,7 +234,8 @@ def streaming_generate(
     self._prepare_cache_for_generation(
         generation_config, model_kwargs, assistant_model, batch_size, max_cache_length, # device
     )
-    if model_kwargs.get("past_key_values").get_seq_length() == 0:
+    if generation_config.use_cache and (model_kwargs.get("past_key_values") is None or
+                                        model_kwargs["past_key_values"].get_seq_length() == 0):
         model_kwargs["past_key_values"] = StreamingCache()
 
     # 8. determine generation mode
@@ -246,6 +258,12 @@ def streaming_generate(
         stopping_criteria=stopping_criteria,
         tokenizer=tokenizer,
     )
+    if scope == "turn":
+        # Leave all other processors (e.g. stop constraints) on the full IDs.
+        for proc in prepared_logits_processor:
+            if (isinstance(proc, RepetitionPenaltyLogitsProcessor) and proc.prompt_ignore_length is None
+                    and not any(proc is custom for custom in logits_processor)):
+                proc.prompt_ignore_length = input_ids_length
 
     model_kwargs["use_cache"] = generation_config.use_cache
 

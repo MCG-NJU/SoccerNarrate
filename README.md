@@ -185,7 +185,8 @@ export OUTPUT_DIR="./checkpoints"
 export GPUS_PER_NODE=8
 export LEARNING_RATE=1e-6
 export BETA=0.1
-export LENGTH_NORM=True
+export LENGTH_NORM=False
+export NLL_WEIGHT=0.5
 export INCLUDE_PREFIX_VIDEO=True
 
 bash tools/multi_nodes_dpo.sh
@@ -195,7 +196,8 @@ bash tools/multi_nodes_dpo.sh
 <summary>Key DPO hyperparameters</summary>
 
 - `BETA`: DPO temperature coefficient (default `0.1`).
-- `LENGTH_NORM`: Whether to normalize macro-window log-probabilities by supervised token count (`True` / `False`).
+- `LENGTH_NORM`: Whether to normalize macro-window log-probabilities by supervised token count (default `False`, using summed log-probabilities).
+- `NLL_WEIGHT`: Chosen-branch token-mean NLL anchor weight (`loss = dpo_loss + NLL_WEIGHT * nll_loss`; default `0.5`, set `0` for plain DPO).
 - `INCLUDE_PREFIX_VIDEO`: Include prefix visual context before the preference window (`True`).
 - `TEXT_SINK` / `TEXT_SLIDING_WINDOW`: Streaming KV-cache text sink and sliding window sizes (default `512` / `512`).
 

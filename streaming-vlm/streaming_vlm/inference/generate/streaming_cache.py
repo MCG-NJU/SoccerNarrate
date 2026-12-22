@@ -31,6 +31,9 @@ class _CacheView:
     def __len__(self) -> int:
         return len(self.parent.layers)
 
+    def __iter__(self):
+        return (getattr(layer, self.attr) for layer in self.parent.layers)
+
     def __getitem__(self, layer_idx: int) -> torch.Tensor:
         layer = self._ensure_layer(layer_idx)
         return getattr(layer, self.attr)
@@ -54,6 +57,11 @@ class StreamingCache(DynamicCache):
         # Provide legacy-style access for callers that mutate key/value tensors directly.
         self.key_cache = _CacheView(self, "keys")
         self.value_cache = _CacheView(self, "values")
+
+    def crop(self, max_length: int):
+        super().crop(max_length)
+        length = self.get_seq_length()
+        self.position_ids_cache = [p[..., :length] for p in self.position_ids_cache]
 
     def _ensure_layer(self, layer_idx: int) -> DynamicLayer:
         # Helper so views and updates can grow the cache lazily.

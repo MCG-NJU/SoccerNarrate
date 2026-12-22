@@ -25,9 +25,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import torch
 from torch.utils.data import Dataset
 from transformers import AutoProcessor, logging
-from qwen_vl_utils.vision_process import process_vision_info, VIDEO_MAX_TOKEN_NUM, SPATIAL_MERGE_SIZE, FRAME_FACTOR
+from qwen_vl_utils import vision_process
+from qwen_vl_utils.vision_process import process_vision_info, FRAME_FACTOR
+from streaming_vlm.data.dpo_video_reader import register_if_requested
 from streaming_vlm.utils.get_qwen_range import get_qwen_range
-from streaming_vlm.utils.text_window_utils import compute_middle_truncation
+from streaming_vlm.utils.text_window_utils import truncate_previous_text
 
 logger = logging.get_logger(__name__)
 
@@ -52,7 +54,7 @@ def _get_video_info(video_path: str) -> Tuple[Optional[int], Optional[float], Op
     try:
         import decord
 
-        vr = decord.VideoReader(video_path)
+        vr = decord.VideoReader(video_path, num_threads=1)
         total_frames = len(vr)
         fps = float(vr.get_avg_fps())
         if total_frames > 0 and fps > 0:
@@ -193,8 +195,12 @@ class LMMDataset(Dataset):
                 os.environ.get("QWENVL_TOTAL_PIXELS", os.environ.get("VIDEO_TOTAL_PIXELS", "0")),
             )
         )
-        image_factor = 14 * SPATIAL_MERGE_SIZE
-        self._video_frame_max_pixels_limit = int(VIDEO_MAX_TOKEN_NUM * image_factor * image_factor)
+        # 0.0.11 expresses the cap in pixels, newer versions in merged tokens.
+        if hasattr(vision_process, "VIDEO_MAX_PIXELS"):
+            self._video_frame_max_pixels_limit = vision_process.VIDEO_MAX_PIXELS
+        else:
+            image_factor = 14 * vision_process.SPATIAL_MERGE_SIZE
+            self._video_frame_max_pixels_limit = vision_process.VIDEO_MAX_TOKEN_NUM * image_factor**2
 
         # For long streaming windows, applying the same pixel budget to *every* video clip will
         # make total visual tokens scale linearly with the number of clips (often causing OOM).
@@ -437,54 +443,28 @@ class LMMDataset(Dataset):
     def _apply_previous_text_truncation(
         self, inputs: Dict[str, torch.Tensor], has_previous_text: bool
     ) -> None:
-        if not has_previous_text:
-            return
-        if self.text_sink == 0 and self.text_sliding_window == 0:
-            return
-        input_ids = inputs["input_ids"]
-        prev_range = self.get_range(input_ids, "previous text", 0, contain_lf=True, strict=False)
-        if prev_range is None:
-            return
-        prev_start, prev_end = prev_range
-        trunc = compute_middle_truncation(
-            input_ids=input_ids,
-            body_start=prev_start,
-            body_end=prev_end,
-            keep_left=self.text_sink,
-            keep_right=self.text_sliding_window,
-            tokenizer=self.tokenizer,
-            align_right_boundary=True,
-        )
-        truncate_start = trunc["cut_start"]
-        truncate_end = trunc["cut_end"]
-        if truncate_start is None or truncate_end is None:
-            return
-        inputs["input_ids"] = torch.cat(
-            [input_ids[:, :truncate_start], input_ids[:, truncate_end + 1 :]], dim=1
-        ).contiguous()
-        if "attention_mask" in inputs:
-            attn = inputs["attention_mask"]
-            inputs["attention_mask"] = torch.cat(
-                [attn[:, :truncate_start], attn[:, truncate_end + 1 :]], dim=1
-            ).contiguous()
+        if has_previous_text:
+            truncate_previous_text(inputs, self.tokenizer, self.text_sink, self.text_sliding_window)
 
     def _build_labels(self, inputs: Dict[str, torch.Tensor], assistant_mask: List[bool]) -> torch.Tensor:
         input_ids = inputs["input_ids"]
         labels = torch.full_like(input_ids, fill_value=-100, dtype=input_ids.dtype)
 
-        im_start_idxs = (input_ids == self.im_start_id).nonzero()
-        im_end_idxs = (input_ids == self.im_end_id).nonzero()
-        assistant_idx = 0
-        for (sample_idx, im_start_idx), (sample_idx, im_end_idx) in zip(im_start_idxs, im_end_idxs):
-            if input_ids[sample_idx, im_start_idx + 1] != self.assistant_id:
-                continue
-            labels[sample_idx, im_start_idx + 3 : im_end_idx + 1] = input_ids[
-                sample_idx, im_start_idx + 3 : im_end_idx + 1
-            ]
-            if assistant_idx < len(assistant_mask) and not assistant_mask[assistant_idx]:
-                labels[sample_idx, im_start_idx : im_end_idx + 1] = -100
-            assistant_idx += 1
-
+        # getitem builds one conversation per branch. Validate pairs and the
+        # exact role header instead of silently shifting supervision on malformed input.
+        ids = input_ids.squeeze(0).tolist()
+        starts = [i for i, t in enumerate(ids) if t == self.im_start_id]
+        ends = [i for i, t in enumerate(ids) if t == self.im_end_id]
+        if len(starts) != len(ends) or any(not a < b < c for a, b, c in zip(starts, ends, starts[1:] + [len(ids)])):
+            raise ValueError("Unbalanced chat message delimiters")
+        assistants = [(a, b) for a, b in zip(starts, ends) if ids[a+1] == self.assistant_id]
+        if len(assistants) != len(assistant_mask):
+            raise ValueError("Assistant turn count does not match the supervision mask")
+        for (a, b), supervise in zip(assistants, assistant_mask):
+            if ids[a+2] != self.newline_id:
+                raise ValueError("Unexpected DPO assistant role delimiter")
+            if supervise:
+                labels[:, a+3:b+1] = input_ids[:, a+3:b+1]
         return labels
 
     def _build_inputs(
@@ -495,6 +475,7 @@ class LMMDataset(Dataset):
         video_inputs=None,
     ) -> Tuple[Dict[str, torch.Tensor], Any, Any]:
         if image_inputs is None and video_inputs is None:
+            register_if_requested()  # in the actual loader process, including spawn workers
             image_inputs, video_inputs = process_vision_info(conversation)
 
         text = self.processor.apply_chat_template(

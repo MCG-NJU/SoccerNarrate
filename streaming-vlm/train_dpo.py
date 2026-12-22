@@ -1,22 +1,15 @@
-from types import MethodType
-# patch incorrect liger kernel
-
-
 from dataclasses import asdict, dataclass
 from contextlib import contextmanager
+import inspect
 from typing import Optional
 import transformers
 from transformers import Trainer, AutoProcessor, HfArgumentParser, TrainingArguments, AutoConfig, logging
 
-from streaming_vlm.inference.qwen2.pos_emb import get_rope_index as get_qwen2_rope_index
-from streaming_vlm.inference.qwen2_5.pos_emb import get_rope_index as get_qwen2_5_rope_index
-from streaming_vlm.inference.qwen3.pos_emb import get_rope_index as get_qwen3_rope_index
-import os
+from streaming_vlm.utils.training_model import configure_streaming_model, find_resume_checkpoint, publish_final
 import torch
 import torch.nn.functional as F
 from models import ModelArguments
 from streaming_vlm.data.lmm_dataset_dpo import DataArguments, LMMDataset, EvalDataArguments
-from transformers import set_seed
 
 logger = logging.get_logger(__name__)
 
@@ -48,93 +41,12 @@ def _temporary_unset_hf_deepspeed_config():
         hf_deepspeed.set_hf_deepspeed_config(cfg_obj)
 
 
-def _select_get_rope_index(architecture_name: str):
-    """Pick the RoPE index implementation that matches the loaded architecture."""
-    if "Qwen3" in architecture_name:
-        return get_qwen3_rope_index
-    if "Qwen2_5" in architecture_name or "Qwen2.5" in architecture_name:
-        return get_qwen2_5_rope_index
-    return get_qwen2_rope_index
-
-def find_resume_checkpoint(run_name: str, output_dir: str):
-    """
-    In the parent directory of output_dir, search in reverse order by {run_name}_YYYYmmdd_HHMMSS:
-      - Enter the latest run directory
-      - Find the first checkpoint containing train_stats.json in reverse order by step
-    Return None if not found
-    """
-    parent = os.path.dirname(os.path.abspath(output_dir))
-    if not os.path.isdir(parent):
-        return None
-
-    # Directory names can be sorted in reverse lexicographic order (YYYYmmdd_HHMMSS is consistent with lexicographic order)
-
-    run_dirs = sorted(
-        [d for d in os.listdir(parent) if d.startswith(run_name)],
-        reverse=True
-    )
-    for d in run_dirs:
-        run_path = os.path.join(parent, d)
-        print(f"[resume] Checking directory {run_path}")
-        if not os.path.isdir(run_path):
-            continue
-
-        # Find checkpoint-*, sort by number in descending order
-        ckpts = []
-        for name in os.listdir(run_path):
-            if name.startswith("checkpoint-"):
-                try:
-                    step = int(name.split("-", 1)[1])
-                except:
-                    step = -1
-                ckpts.append((step, os.path.join(run_path, name)))
-        ckpts.sort(key=lambda x: x[0], reverse=True)
-
-        for _, cp in ckpts:
-            if os.path.isfile(os.path.join(cp, "trainer_state.json")):
-                print(f"[resume] Resuming from {cp}")
-                return cp
-    print(f"[resume] No checkpoint found")
-    return None
-
-
 @dataclass
 class DPOArguments:
     beta: float = 0.1
     ref_model_name_or_path: Optional[str] = None
     length_norm: bool = False
-
-
-def _get_batch_logps(logits: torch.Tensor, labels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Memory-safe logp sum for `labels != -100` positions.
-
-    NOTE: This does NOT compute a full `log_softmax` tensor (which can OOM for long sequences + large vocab).
-    """
-    shift_logits = logits[:, :-1, :]  # predicts labels[:, 1:]
-    shift_labels = labels[:, 1:]
-    mask = shift_labels != -100
-    batch_size = logits.shape[0]
-
-    if mask.sum() == 0:
-        return (
-            torch.zeros(batch_size, device=logits.device, dtype=torch.float32),
-            torch.zeros(batch_size, device=logits.device, dtype=torch.long),
-        )
-
-    # Select only supervised positions (often tiny compared to seq_len).
-    selected_logits = shift_logits[mask]  # (N, vocab)
-    selected_labels = shift_labels[mask]  # (N,)
-    nll = F.cross_entropy(selected_logits, selected_labels, reduction="none")  # (N,)
-    token_logps = -nll  # (N,)
-
-    # Sum per sample.
-    sample_ids = mask.nonzero(as_tuple=False)[:, 0]  # (N,)
-    logps = torch.zeros(batch_size, device=logits.device, dtype=token_logps.dtype)
-    logps.scatter_add_(0, sample_ids, token_logps)
-    lengths = torch.zeros(batch_size, device=logits.device, dtype=torch.long)
-    lengths.scatter_add_(0, sample_ids, torch.ones_like(sample_ids, dtype=torch.long))
-    return logps, lengths
+    nll_weight: float = 0.5
 
 
 def _fill_shared_vision_inputs(chosen_inputs: dict, rejected_inputs: dict) -> None:
@@ -151,203 +63,118 @@ def _fill_shared_vision_inputs(chosen_inputs: dict, rejected_inputs: dict) -> No
             rejected_inputs[k] = chosen_inputs[k]
 
 
-def _forward_logps(
-    model,
-    model_inputs: dict,
-    labels: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """
-    Return (logp_sum, num_supervised_tokens) for this batch.
-
-    Fast path: use `logits_to_keep=<indices>` to only compute logits at supervised positions.
-    Fallback: compute full logits then select supervised positions.
-    """
-    batch_size = labels.shape[0]
-    if batch_size != 1:
-        outputs = model(**model_inputs, use_cache=False)
-        return _get_batch_logps(outputs.logits, labels)
-
-    shift_labels = labels[:, 1:]
-    mask = shift_labels != -100
-    positions = mask[0].nonzero(as_tuple=False).squeeze(1)  # positions in logits[:, :-1]
-    if positions.numel() == 0:
-        return (
-            torch.zeros(1, device=labels.device, dtype=torch.float32),
-            torch.zeros(1, device=labels.device, dtype=torch.long),
-        )
-
-    # Prefer CPU indices for broad compatibility across wrappers/backends.
-    logits_to_keep = positions.detach().to("cpu")
-    try:
-        try:
-            outputs = model(**model_inputs, use_cache=False, logits_to_keep=logits_to_keep)
-        except TypeError:
-            outputs = model(**model_inputs, use_cache=False, logits_to_keep=logits_to_keep.tolist())
-        logits = outputs.logits
-        targets = labels[:, positions + 1]  # (1, K)
-        if os.environ.get("DPO_DEBUG_SHAPES"):
-            try:
-                rank = int(os.environ.get("RANK") or os.environ.get("LOCAL_RANK") or "0")
-            except Exception:
-                rank = 0
-            if rank == 0:
-                max_n = int(os.environ.get("DPO_DEBUG_SHAPES_N") or 3)
-                debug_cnt = int(getattr(_forward_logps, "_debug_cnt", 0))
-                if debug_cnt < max_n:
-                    logger.warning(
-                        f"[DPO_DEBUG] logits={tuple(logits.shape)} labels={tuple(labels.shape)} "
-                        f"keep={int(positions.numel())} targets={tuple(targets.shape)}"
-                    )
-                    setattr(_forward_logps, "_debug_cnt", debug_cnt + 1)
-
-        # Some model wrappers may ignore `logits_to_keep` and return full logits.
-        # Support three cases:
-        # 1) logits is already (1, K, V) aligned to `positions`
-        # 2) logits is full (1, L, V) aligned to input_ids (or shifted)
-        # 3) logits is last-N (1, N, V) (rare)
-        if logits.dim() == 3:
-            if logits.shape[1] == positions.numel():
-                selected_logits = logits
-            else:
-                # Infer alignment of returned logits.
-                if logits.shape[1] == labels.shape[1]:
-                    base_logits = logits[:, :-1, :]
-                    offset = 0
-                elif logits.shape[1] == labels.shape[1] - 1:
-                    base_logits = logits
-                    offset = 0
-                elif logits.shape[1] < labels.shape[1] - 1:
-                    # Assume last-N of shift logits.
-                    base_logits = logits
-                    offset = (labels.shape[1] - 1) - logits.shape[1]
-                else:
-                    base_logits = logits[:, :-1, :]
-                    offset = 0
-
-                rel_pos = positions - offset
-                rel_min = int(rel_pos.min().item())
-                rel_max = int(rel_pos.max().item())
-                if rel_pos.numel() != positions.numel() or rel_min < 0 or rel_max >= base_logits.shape[1]:
-                    # Fallback to a full forward (without logits_to_keep) for correctness.
-                    outputs_full = model(**model_inputs, use_cache=False)
-                    return _get_batch_logps(outputs_full.logits, labels)
-                selected_logits = base_logits[:, rel_pos, :]
-
-            nll = F.cross_entropy(
-                selected_logits.reshape(-1, selected_logits.size(-1)),
-                targets.reshape(-1),
-                reduction="sum",
-            )
-        else:
-            # Unexpected logits shape, fallback to full forward for correctness.
-            outputs_full = model(**model_inputs, use_cache=False)
-            return _get_batch_logps(outputs_full.logits, labels)
-        logp_sum = (-nll).view(1)
-        length = torch.tensor([positions.numel()], device=labels.device, dtype=torch.long)
-        return logp_sum, length
-    except TypeError as exc:
-        # Some models (e.g. Qwen2-VL) don't expose `logits_to_keep` on the top-level forward.
-        # To avoid materializing full (B, L, V) logits (often OOM), compute hidden_states then slice lm_head manually.
-        if "logits_to_keep" not in str(exc):
-            raise
-
-        base_model = getattr(model, "model", None)
-        lm_head = getattr(model, "lm_head", None)
-        if base_model is None or lm_head is None:
-            outputs = model(**model_inputs, use_cache=False)
-            return _get_batch_logps(outputs.logits, labels)
-
-        outputs = base_model(
-            **model_inputs,
-            use_cache=False,
-            output_attentions=False,
-            output_hidden_states=False,
-            return_dict=True,
-        )
-        hidden_states = outputs[0]
-        selected_logits = lm_head(hidden_states[:, logits_to_keep, :])
-        nll = F.cross_entropy(
-            selected_logits.reshape(-1, selected_logits.size(-1)),
-            targets.reshape(-1),
-            reduction="sum",
-        )
-        logp_sum = (-nll).view(1)
-        length = torch.tensor([positions.numel()], device=labels.device, dtype=torch.long)
-        return logp_sum, length
-    except Exception as exc:
-        # Some backends accept `logits_to_keep` but error at runtime (dtype/device expectations).
-        if "logits_to_keep" in str(exc):
-            outputs = model(**model_inputs, use_cache=False)
-            return _get_batch_logps(outputs.logits, labels)
-        raise
+def _forward_logps(model, model_inputs, labels):
+    """Project only hidden states preceding at least one supervised token (including EOS)."""
+    targets = labels[:, 1:]
+    mask = targets.ne(-100)
+    lengths = mask.sum(1)
+    if (lengths == 0).any():
+        raise ValueError("Every DPO example needs at least one supervised target per branch")
+    positions = mask.any(0).nonzero(as_tuple=True)[0]
+    base = getattr(model, "module", model)
+    if hasattr(base, "get_output_embeddings") and "logits_to_keep" not in inspect.signature(base.forward).parameters:
+        # Older Qwen wrappers have no logits_to_keep. Keep their *multimodal*
+        # forward (including distributed wrappers), slicing just before projection.
+        head = base.get_output_embeddings()
+        with head.register_forward_pre_hook(lambda _, args: (args[0].index_select(1, positions),)):
+            logits = model(**model_inputs, use_cache=False).logits
+    else:
+        logits = model(**model_inputs, use_cache=False, logits_to_keep=positions).logits
+    if logits is None or logits.shape[:2] != (labels.shape[0], positions.numel()):
+        raise RuntimeError("DPO requires selective logits; disable Liger fused_linear_cross_entropy")
+    selected = targets.index_select(1, positions)
+    nll = F.cross_entropy(logits.float().transpose(1, 2), selected, ignore_index=-100, reduction="none")
+    return -nll.sum(1), lengths
 
 
-def compute_loss_dpo(self, model, inputs, return_outputs=False, num_items_in_batch=None):
-    chosen_inputs = {k[len("chosen_"):]: v for k, v in inputs.items() if k.startswith("chosen_")}
-    rejected_inputs = {k[len("rejected_"):]: v for k, v in inputs.items() if k.startswith("rejected_")}
+def preference_loss(chosen, rejected, ref_chosen, ref_rejected, chosen_lengths, rejected_lengths,
+                    *, beta, length_norm, nll_weight):
+    cden, rden = chosen_lengths.clamp(min=1), rejected_lengths.clamp(min=1)
+    chosen_mean, rejected_mean = chosen / cden, rejected / rden
+    cr, rr = chosen - ref_chosen, rejected - ref_rejected
+    if length_norm:
+        cr, rr = cr / cden, rr / rden
+    margins = beta * (cr - rr)
+    dpo = -F.logsigmoid(margins).mean()
+    nll = -chosen_mean.mean()
+    return dpo + nll_weight * nll, margins, dict(
+        dpo_loss=dpo, nll_loss=nll, chosen_logp_mean=chosen_mean.mean(),
+        rejected_logp_mean=rejected_mean.mean(), reward_margin=margins.mean())
 
-    chosen_labels = chosen_inputs.pop("labels")
-    rejected_labels = rejected_inputs.pop("labels")
 
-    _fill_shared_vision_inputs(chosen_inputs, rejected_inputs)
+def metric_totals(values, cpu_group=None):
+    vector = torch.stack([value.detach().cpu() for value in values])
+    if cpu_group is not None:
+        torch.distributed.all_reduce(vector, group=cpu_group)
+    return vector
 
-    chosen_logps, chosen_lengths = _forward_logps(model, chosen_inputs, chosen_labels)
-    rejected_logps, rejected_lengths = _forward_logps(model, rejected_inputs, rejected_labels)
 
-    ref_model = getattr(self, "ref_model", None)
-    if ref_model is None:
-        raise ValueError("ref_model is required for DPO training")
+class DPOTrainer(Trainer):
+    def __init__(self, *, ref_model, dpo_args, **kwargs):
+        if dpo_args.beta <= 0 or dpo_args.nll_weight < 0:
+            raise ValueError("beta must be positive and nll_weight nonnegative")
+        super().__init__(**kwargs)
+        self.ref_model = ref_model.eval()
+        self.dpo_args = dpo_args
+        self.model_accepts_loss_kwargs = False  # Trainer must scale our per-example mean over accumulation.
+        self.label_names = ["chosen_labels", "rejected_labels"]
+        self._dpo_metrics = {}
+        self.dpo_metric_group = None
+        dist = torch.distributed
+        if dist.is_initialized() and dist.get_world_size() > 1:
+            self.dpo_metric_group = dist.new_group(backend="gloo")
 
-    input_device = chosen_inputs["input_ids"].device
-    ref_device = next(ref_model.parameters()).device
-    if ref_device != input_device:
-        ref_model.to(input_device)
+    def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
+        chosen = {k.removeprefix("chosen_"): v for k, v in inputs.items() if k.startswith("chosen_")}
+        rejected = {k.removeprefix("rejected_"): v for k, v in inputs.items() if k.startswith("rejected_")}
+        cl, rl = chosen.pop("labels"), rejected.pop("labels")
+        _fill_shared_vision_inputs(chosen, rejected)
+        if next(self.ref_model.parameters()).device != cl.device:
+            self.ref_model.to(cl.device)
+        with torch.no_grad():
+            rc, _ = _forward_logps(self.ref_model, chosen, cl)
+            rr, _ = _forward_logps(self.ref_model, rejected, rl)
+        c, cn = _forward_logps(model, chosen, cl)
+        r, rn = _forward_logps(model, rejected, rl)
+        cfg = self.dpo_args
+        loss, margins, metrics = preference_loss(c, r, rc, rr, cn, rn, beta=cfg.beta,
+                                                 length_norm=cfg.length_norm, nll_weight=cfg.nll_weight)
+        phase = "train" if model.training else "eval"
+        with torch.no_grad():
+            totals = self._dpo_metrics.setdefault(phase, {})
+            for k, value in {**metrics, "count": loss.new_ones(())}.items():
+                totals[k] = totals.get(k, 0) + value.detach() * len(c)
+        return (loss, {"dpo_logits": margins}) if return_outputs else loss
 
-    with torch.no_grad():
-        ref_chosen_logps, _ = _forward_logps(ref_model, chosen_inputs, chosen_labels)
-        ref_rejected_logps, _ = _forward_logps(ref_model, rejected_inputs, rejected_labels)
-
-    if getattr(self, "dpo_length_norm", False):
-        chosen_den = chosen_lengths.clamp(min=1)
-        rejected_den = rejected_lengths.clamp(min=1)
-        chosen_logps = chosen_logps / chosen_den
-        rejected_logps = rejected_logps / rejected_den
-        ref_chosen_logps = ref_chosen_logps / chosen_den
-        ref_rejected_logps = ref_rejected_logps / rejected_den
-
-    beta = float(getattr(self, "dpo_beta", 0.1))
-    logits = beta * ((chosen_logps - rejected_logps) - (ref_chosen_logps - ref_rejected_logps))
-    loss = (-F.logsigmoid(logits)).mean()
-    return (loss, {"dpo_logits": logits}) if return_outputs else loss
+    def log(self, logs, start_time=None):
+        phase = "eval" if "eval_loss" in logs else "train" if "loss" in logs else None
+        if phase in self._dpo_metrics:
+            totals = self._dpo_metrics.pop(phase)
+            values = metric_totals(totals.values(), self.dpo_metric_group)
+            totals = dict(zip(totals, values.tolist()))
+            count = totals.pop("count")
+            prefix = "eval_" if phase == "eval" else ""
+            logs.update({prefix + k: v/count for k, v in totals.items()})
+        super().log(logs, start_time)
 
 
 if __name__ == "__main__":
     training_args, model_args, data_args, eval_data_args, dpo_args = HfArgumentParser(
         (TrainingArguments, ModelArguments, DataArguments, EvalDataArguments, DPOArguments)
     ).parse_args_into_dataclasses()
-
     # DPO dataset provides keys like `chosen_input_ids`/`rejected_input_ids`.
     # The default `remove_unused_columns=True` would drop them all (not in model.forward signature),
     # resulting in an empty batch before `compute_loss_dpo` sees the inputs.
     training_args.remove_unused_columns = False
 
-    # Simple resume strategy: find the latest run with the same RUN_NAME, select the last checkpoint containing train_stats.json
     resume_ckpt = find_resume_checkpoint(training_args.run_name, training_args.output_dir)
 
     config = AutoConfig.from_pretrained(model_args.pretrained_model_name_or_path, trust_remote_code=True)
     model = getattr(transformers, config.architectures[0]).from_pretrained(
             model_args.pretrained_model_name_or_path, 
-            dtype="auto", attn_implementation='flash_attention_2'
+            torch_dtype="auto", attn_implementation='flash_attention_2'
         )
-    rope_getter = _select_get_rope_index(config.architectures[0])
-    model.get_rope_index = MethodType(rope_getter, model)
-    # for m in ["visual", "vision_tower"]:
-    for m in ["visual"]:
-        try:
-            getattr(model, m).requires_grad_(False)
-            print(f"Freezing module {m}")
-        except:
-            print(f"Module {m} not found in model")
+    configure_streaming_model(model, config.architectures[0])
 
     processor = AutoProcessor.from_pretrained(
         model_args.pretrained_model_name_or_path,
@@ -362,13 +189,24 @@ if __name__ == "__main__":
     with _temporary_unset_hf_deepspeed_config():
         ref_model = getattr(transformers, config.architectures[0]).from_pretrained(
             ref_path,
-            dtype="auto",
+            torch_dtype="auto",
             attn_implementation='flash_attention_2'
         )
-    ref_model.get_rope_index = MethodType(rope_getter, ref_model)
-    ref_model.eval()
-    for p in ref_model.parameters():
-        p.requires_grad_(False)
+    configure_streaming_model(ref_model, config.architectures[0])
+    ref_model.requires_grad_(False).eval()
+    if training_args.use_liger_kernel:
+        # Liger 0.8's SFT fused forward ignores logits_to_keep without labels.
+        # Keep Liger RoPE/norm/MLP on BOTH models and the native selective HF head.
+        from liger_kernel.transformers import _apply_liger_kernel_to_instance
+        kernel_config = {**(getattr(training_args, "liger_kernel_config", None) or {}),
+                         "fused_linear_cross_entropy": False}
+        _apply_liger_kernel_to_instance(model=ref_model, **kernel_config)
+        if hasattr(training_args, "liger_kernel_config"):
+            training_args.liger_kernel_config = kernel_config
+        else:
+            # Older Trainer applies Liger without forwarding configuration.
+            _apply_liger_kernel_to_instance(model=model, **kernel_config)
+            training_args.use_liger_kernel = False
 
     train_dataset = LMMDataset(
         **asdict(data_args),
@@ -384,16 +222,9 @@ if __name__ == "__main__":
         **asdict(model_args),
         processor=processor,
         model_architecture=config.architectures[0],
-    )
-    # Add after model is built but before Trainer
-    if hasattr(model, "llm_model_embed_tokens"):
-        print("delattr llm_model_embed_tokens")
-        delattr(model, "llm_model_embed_tokens")
-
-    # Make same-name access a property that returns the actual weights (still shared, no extra memory usage)
-    setattr(type(model), "llm_model_embed_tokens", property(lambda self: self.llm.model.embed_tokens))
-
-    trainer = Trainer(
+    ) if training_args.eval_strategy != "no" and eval_data_args.eval_annotation_paths else None
+    trainer = DPOTrainer(
+        ref_model=ref_model, dpo_args=dpo_args,
         model=model,
         args=training_args,
         train_dataset=train_dataset,
@@ -401,9 +232,9 @@ if __name__ == "__main__":
         data_collator=train_dataset.data_collator,
         processing_class=processor
     )
-    trainer.ref_model = ref_model
-    trainer.dpo_beta = dpo_args.beta
-    trainer.dpo_length_norm = dpo_args.length_norm
-    trainer.compute_loss = MethodType(compute_loss_dpo, trainer)
-    # Pass specific path or False depending on whether resuming training
-    trainer.train(resume_from_checkpoint=resume_ckpt if resume_ckpt else False)
+    try:
+        trainer.train(resume_from_checkpoint=resume_ckpt or False)
+        publish_final(trainer)
+    finally:
+        if trainer.dpo_metric_group is not None:
+            torch.distributed.destroy_process_group(trainer.dpo_metric_group)

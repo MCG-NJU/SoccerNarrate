@@ -5,11 +5,12 @@ from dataclasses import dataclass, field
 import json, torch, random, tqdm, io, functools,os
 from PIL import Image
 from torch.utils.data import Dataset
-from transformers import logging, AutoProcessor, AutoModel, Qwen2_5_VLForConditionalGeneration, Qwen3VLForConditionalGeneration
+from pathlib import Path
+from transformers import logging, AutoProcessor, Qwen2_5_VLForConditionalGeneration
 from torchvision.transforms.functional import pil_to_tensor
 from transformers.feature_extraction_utils import BatchFeature
 from collections import defaultdict
-from livecc_utils import _read_video_decord_plus, _spatial_resize_video
+from streaming_vlm.livecc_utils import _read_video_decord_plus, _spatial_resize_video
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from typing import List
 from qwen_vl_utils.vision_process import smart_nframes, process_vision_info, FPS, FORCE_QWENVL_VIDEO_READER
@@ -22,8 +23,9 @@ EVENT_PRE_SEC = float(os.environ.get('EVENT_PRE_SEC', 2.0))   # treat event acti
 EVENT_POST_SEC = float(os.environ.get('EVENT_POST_SEC', 4.0)) # treat event active after t
 
 
+from streaming_vlm.data.text_stream import get_phrase_before_timestamp
 from streaming_vlm.utils.get_qwen_range import get_qwen_range
-from streaming_vlm.utils.text_window_utils import compute_middle_truncation
+from streaming_vlm.utils.text_window_utils import truncate_previous_text
 from transformers import set_seed
 
 class mute_stderr_ffmpeg:
@@ -67,40 +69,6 @@ def bytes_to_pil(image_bytes):
         image = image.convert('RGBA')
     return image.convert('RGB')
 
-
-def get_phrase_before_timestamp(text_stream, timestamp, start_from: int = 0):
-    """From a word stream with timestamps, extract the phrase consisting of all words whose end time is before the given timestamp."""
-    if not text_stream or len(text_stream) == 0:
-        return '', 0, None
-    if start_from < 0:
-        start_from = 0
-    if start_from >= len(text_stream):
-        return '', len(text_stream), None
-    
-    phrase = ''
-    last_category = None
-    actual_i = start_from
-    for i, item in enumerate(text_stream[start_from:]):
-        if not isinstance(item, (list, tuple)) or len(item) < 3:
-            continue
-        # Support both old and new formats: [ws, we, word, category] or [ws, we, word]
-        if len(item) >= 4:
-            ws, we, word, category = item[0], item[1], item[2], item[3]
-        else:
-            ws, we, word = item[0], item[1], item[2]
-            category = None
-        
-        if timestamp >= we:
-            phrase += ' ' + str(word).strip()
-            if category is not None:
-                last_category = category
-            actual_i = i + start_from
-            if i == len(text_stream[start_from:]) - 1:
-                actual_i += 1
-                break
-        else:
-            break
-    return phrase.strip(), actual_i, last_category
 
 def _filter_events_in_window(
     event_stream,
@@ -308,7 +276,7 @@ class LMMDataset(Dataset):
                         {'type': 'text',  'text': f'Time={start_timestamp:.1f}-{end_timestamp:.1f}s' + f'{question}' + event_text},
                         {'type': 'video', 'video': clip[:self.initial_fps_frames]},
                     ]
-        assistant_content = [{'type': 'text', 'text': answer + '\n' + phrase + ' ...'}]
+        assistant_content = [{'type': 'text', 'text': (answer + '\n' if answer else '') + phrase + ' ...'}]
         conversation = [
             {
                 'role': 'user',
@@ -355,7 +323,7 @@ class LMMDataset(Dataset):
                     {'type': 'text',  'text': f'Time={start_timestamp:.1f}-{end_timestamp:.1f}s {question}' + event_text},
                     {'type': 'video', 'video': frames},
                 ]
-            assistant_content = [{'type': 'text', 'text': answer + '\n' + phrase + ' ...'}]
+            assistant_content = [{'type': 'text', 'text': (answer + '\n' if answer else '') + phrase + ' ...'}]
 
             conversation.extend([
                 {
@@ -397,11 +365,19 @@ class LMMDataset(Dataset):
                     special_process_for_stream = 'text_stream' in element
                     break
         
-        if not os.path.exists(conversation[0]['content'][0]['video']):
-            if os.path.exists(os.path.join(os.environ['DATASET_PATH'], conversation[0]['content'][0]['video'])):    
-                conversation[0]['content'][0]['video'] = os.path.join(os.environ['DATASET_PATH'], conversation[0]['content'][0]['video'])
-            else:
-                raise ValueError(f"Video {conversation[0]['content'][0]['video']} not found")
+        video_info = conversation[0]['content'][0]
+        if isinstance(video_info.get('video'), (str, os.PathLike)):
+            video = Path(video_info['video'])
+            src, dst = os.getenv('VIDEO_PATH_PREFIX_FROM'), os.getenv('VIDEO_PATH_PREFIX_TO')
+            if bool(src) != bool(dst):
+                raise ValueError("Set both VIDEO_PATH_PREFIX_FROM and VIDEO_PATH_PREFIX_TO")
+            if src and video.is_relative_to(src):
+                video = Path(dst) / video.relative_to(src)
+            if not video.exists():
+                video = Path(os.environ.get('DATASET_PATH', '')) / video
+            if not video.exists():
+                raise ValueError(f"Video {video} not found")
+            video_info['video'] = str(video)
         if special_process_for_stream:
             conversation, video_inputs = self.preprocess_conversation_stream(conversation)
             image_inputs = None
@@ -423,23 +399,8 @@ class LMMDataset(Dataset):
             return_tensors="pt",
         )
 
-        if previous_text and (self.text_sink != 0 or self.text_sliding_window != 0):
-            previous_text_start_idx, previous_text_end_idx = self.get_range(inputs.input_ids, 'previous text', 0, contain_lf=True)
-            trunc = compute_middle_truncation(
-                input_ids=inputs.input_ids,
-                body_start=previous_text_start_idx,
-                body_end=previous_text_end_idx,
-                keep_left=self.text_sink,
-                keep_right=self.text_sliding_window,
-                tokenizer=getattr(self.processor, "tokenizer", None),
-                align_right_boundary=True,
-            )
-            truncate_start = trunc["cut_start"]
-            truncate_end = trunc["cut_end"]
-            if truncate_start is not None and truncate_end is not None:
-                inputs['input_ids'] = torch.cat([inputs.input_ids[:,:truncate_start],inputs.input_ids[:,truncate_end+1:]],dim=1).contiguous()
-                if 'attention_mask' in inputs:
-                    inputs['attention_mask'] = torch.cat([inputs.attention_mask[:,:truncate_start],inputs.attention_mask[:,truncate_end+1:]],dim=1).contiguous()
+        if previous_text:
+            truncate_previous_text(inputs, self.processor.tokenizer, self.text_sink, self.text_sliding_window)
 
         input_ids = inputs.input_ids
         labels = torch.full_like(input_ids, fill_value=-100, dtype=input_ids.dtype)
@@ -452,7 +413,7 @@ class LMMDataset(Dataset):
         inputs['labels'] = labels
         if self.return_conversation:
             inputs['conversation'] = conversation
-            inputs['start_timestamp'] = conversation[0]['content'][0]['video_start']
+            inputs['start_timestamp'] = video_info['video_start']
 
         return inputs
 

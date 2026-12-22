@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
+from .get_qwen_range import previous_text_body
 
 
 def _as_token_list(input_ids) -> list[int]:
@@ -120,3 +121,22 @@ def compute_middle_truncation(
         }
     )
     return info
+
+
+def truncate_previous_text(inputs, tokenizer, keep_left, keep_right):
+    """Keep only sink + recent *body* tokens. Missing custom roles are a no-op."""
+    import torch
+
+    if not (keep_left or keep_right):
+        return
+    bounds = previous_text_body(inputs["input_ids"], tokenizer)
+    if bounds is None:
+        return
+    start, stop = bounds
+    cut = compute_middle_truncation(input_ids=inputs["input_ids"], body_start=start, body_end=stop-1,
+                                    keep_left=keep_left, keep_right=keep_right, tokenizer=tokenizer)
+    a, b = cut["cut_start"], cut["cut_end"]
+    if a is not None:
+        for key in ("input_ids", "attention_mask"):
+            if key in inputs:
+                inputs[key] = torch.cat((inputs[key][:, :a], inputs[key][:, b+1:]), dim=1)
