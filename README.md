@@ -293,3 +293,17 @@ If you find SoccerNarrate useful in your research, please cite our NeurIPS 2026 
 ## 🙏 Acknowledgements
 
 Our codebase builds upon [StreamingVLM](https://github.com/mit-han-lab/streaming-vlm), [LiveCC](https://github.com/showlab/livecc), [Qwen2.5-VL](https://github.com/QwenLM/Qwen2.5-VL), and [SoccerNet](https://www.soccer-net.org/). We thank the authors for their open-source contributions.
+
+---
+
+## 🔄 Updates (Retrained Checkpoints)
+
+We fixed SFT word-cursor overlap at turn boundaries, corrected streaming KV-cache history folding, and limited the repetition penalty to the current turn.
+For this Hugging Face update, we retrained the SoccerNarrate-7B [SFT](https://huggingface.co/JiaZihan1/SoccerNarrate-7B-SFT) and [DPO](https://huggingface.co/JiaZihan1/SoccerNarrate-7B) checkpoints, using unnormalized preference log-probabilities and an NLL anchor to stabilize DPO.
+
+**SoccerNarrate-Eval** (14 classes, `Qwen3-235B` judge):
+
+| Version | Recall (Class / Overall) | Precision (Class / Overall) | F1 (Class / Overall) | Adj. Word Repeat | Missing-Space Collapses |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| SoccerNarrate-7B (Original) | 71.8 / 61.3 | 38.5 / 48.8 | 46.9 / 54.4 | 90.5% | 13 / 90 halves |
+| SoccerNarrate-7B (Retrained) | 69.6 / 64.6 | 34.9 / 48.7 | 42.5 / 55.5 | **0.07%** | **0 / 90 halves** |
