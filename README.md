@@ -83,7 +83,7 @@ https://github.com/user-attachments/assets/b4cbac76-66b7-4b30-acc3-a5316eb0d0af
 | :--- | :--- | :--- | :---: |
 | [**SoccerNarrate-7B**](https://huggingface.co/JiaZihan1/SoccerNarrate-7B) | `Qwen2.5-VL-7B-Instruct` (SFT + MWPA) | 7B | Available |
 | [**SoccerNarrate-7B-SFT**](https://huggingface.co/JiaZihan1/SoccerNarrate-7B-SFT) | `Qwen2.5-VL-7B-Instruct` (SFT) | 7B | Available |
-| [**SoccerNarrate-Data**](https://huggingface.co/datasets/JiaZihan1/SoccerNarrate-Data) | 58.4K streaming SFT segments (52.3K train + 6.1K eval) + 13.7K 15s MWPA preference pairs | 436 full matches (502h) | Available |
+| [**SoccerNarrate-Data**](https://huggingface.co/datasets/JiaZihan1/SoccerNarrate-Data) | 58.4K streaming SFT segments (52.3K train + 6.1K eval) + 13.3K 15s MWPA preference pairs | 436 full matches (502h) | Available |
 
 > All released assets are indexed in the 🤗 [**MCG-NJU / SoccerNarrate Collection**](https://huggingface.co/collections/MCG-NJU/soccernarrate-6b03e5ec4b39ad06088131d2).
 

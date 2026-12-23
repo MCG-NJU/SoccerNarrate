@@ -25,8 +25,7 @@ Example:
   export QWEN_API_URL="http://localhost:8000/v1/chat/completions"
   export QWEN_API_KEY="xxx"
   python eval/llm_as_a_judge/soccernet_vtt_event_mentions.py \
-    --infer-root streaming-vlm/streaming_vlm/inference/infer_test/dpo_from_streamingvlm \
-    --infer-models baseline dpo_from_streamingvlm dpo_from_baseline \
+    --infer-root streaming-vlm/streaming_vlm/inference/infer_test/soccernarrate/test \
     --labels-root /path/to/SoccerNet/SoccerNet-label \
     --num-workers 64 \
     --out-dir eval/llm_as_a_judge/results
@@ -66,13 +65,7 @@ except Exception:  # pragma: no cover
 
 
 DEFAULT_INFER_ROOTS: List[Path] = [
-    # Path("streaming-vlm/streaming_vlm/inference/infer_test/dpo_from_livecc"),
-    # Path("streaming-vlm/streaming_vlm/inference/infer_test/dpo_beta0.1_h2m"),
-    # Path("streaming-vlm/streaming_vlm/inference/infer_test/dpo_beta0.1_newdata_no_lengthnorm"),
-    # Path("streaming-vlm/streaming_vlm/inference/infer_test/baseline_new"),
-    # Path("streaming-vlm/streaming_vlm/inference/infer_test/streamingvlm_test"),
-    # Path("streaming-vlm/streaming_vlm/inference/infer_test/livecc"),
-    Path("streaming-vlm/streaming_vlm/inference/infer_test/dpo_from_baseline_add_kongge"),
+    Path("streaming-vlm/streaming_vlm/inference/infer_test/soccernarrate/test"),
 ]
 DEFAULT_LABEL_ROOT = Path("/path/to/SoccerNet/SoccerNet-label/raw_annos")
 

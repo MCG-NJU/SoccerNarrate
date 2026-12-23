@@ -31,7 +31,7 @@ Organize the official SoccerNet 720p videos, SoccerNet-label event annotations, 
     │       ├── soccernet_train_with_seeks.jsonl  # 52,302 samples + trailing byte-seek index
     │       └── soccernet_test_with_seeks.jsonl   #  6,115 samples + trailing byte-seek index
     └── dpo_annos/                                # Stage 3 MWPA / DPO JSONL (from HuggingFace dpo/)
-        └── dpo_cross_event_15s.jsonl             # 13,683 cross-event preference pairs
+        └── dpo_cross_event_15s.jsonl             # 13,293 cross-event preference pairs
 ```
 
 ### Downloading Official SoccerNet Videos & Labels
