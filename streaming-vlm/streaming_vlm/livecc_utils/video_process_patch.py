@@ -85,6 +85,8 @@ def _read_video_decord_plus(ele: dict, strict_fps: bool = False, drop_last: bool
     # 2) Parse crop range
     video_start = ele.get('video_start', None)
     video_end   = ele.get('video_end',   None)
+    if not len(vr):
+        raise ValueError("Empty video segment")
     video_fps   = vr.get_avg_fps()
 
     clip_idxs, clip_pts = None, None
@@ -92,16 +94,20 @@ def _read_video_decord_plus(ele: dict, strict_fps: bool = False, drop_last: bool
         # NOTE: This function is called per chunk in streaming inference.
         # Avoid scanning all frames (O(total_frames)) on every call by using binary search.
         video_pts = _get_video_pts(vr)
+        if video_start is not None and float(video_start) >= float(video_pts[-1]):
+            raise ValueError("Empty video segment")
         video_start = float(video_pts[0]) if video_start is None else float(video_start)
         video_end = float(video_pts[-1]) if video_end is None else float(video_end)
+        if video_end < video_start:
+            raise ValueError("Empty video segment")
         left = int(np.searchsorted(video_pts, video_start, side="left"))
         right = int(np.searchsorted(video_pts, video_end, side="right"))
         left = max(0, min(left, len(video_pts)))
         right = max(0, min(right, len(video_pts)))
         if left >= right:
-            raise ValueError(
-                f"Empty video segment: start={video_start}, end={video_end}, video_pts=[{video_pts[0]}, {video_pts[-1]}]"
-            )
+            # An interior PTS gap is not EOF. Hold the last available frame without looking ahead.
+            left = max(0, left - 1)
+            right = left + 1
         clip_idxs = np.arange(left, right, dtype=int)
         clip_pts = video_pts[left:right]
         total_frames = right - left
@@ -109,7 +115,14 @@ def _read_video_decord_plus(ele: dict, strict_fps: bool = False, drop_last: bool
         total_frames = len(vr)
 
     # 3) Sampling strategy
-    if not strict_fps:
+    if total_frames == 1:
+        # On long videos a float32 timestamp plus 1e-6 can round back to itself.
+        # Bypass both the empty strict-FPS grid and the adaptive sampler's minimum length.
+        idx = int(clip_idxs[0]) if clip_idxs is not None else 0
+        count = only_get_last_frame or FRAME_FACTOR
+        clip_idxs = [idx] * count
+        clip_pts = [float(_get_video_pts(vr)[idx])] * count
+    elif not strict_fps:
         # Add video_metadata to ele if not present, required by smart_nframes when using fps parameter
         if 'video_metadata' not in ele:
             video_duration = total_frames / video_fps if video_fps > 0 else 0
@@ -127,6 +140,8 @@ def _read_video_decord_plus(ele: dict, strict_fps: bool = False, drop_last: bool
             clip_idxs = np.arange(len(clip_pts))
 
         expected_timestamps = np.arange(clip_pts[0], clip_pts[-1] + 1e-6, 1 / FPS)
+        if not len(expected_timestamps):  # repeated PTS can also collapse the entire grid
+            expected_timestamps = clip_pts[:1]
 
         if len(expected_timestamps) > FPS_MAX_FRAMES:
             if drop_last:
