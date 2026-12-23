@@ -7,11 +7,9 @@ What it does:
   1) For each VTT file, find its corresponding SoccerNet Labels-v2.json.
   2) Slide windows from start to end of the half:
        - window size: 30s (default), stride: 15s (default)
-  3) For each window:
-       - If the window contains >=1 SoccerNet key event, ask the original binary prompt
-         for each event label in that window: did this event happen NOW in this window?
-       - If the window contains no key events, use binary entailment for the 14 Table 2 classes by default.
-         (Optional legacy: 17-way open-set + Background via --neg-window-protocol open.)
+  3) Evaluate the 14 Table 2 classes by default (--eval-label-set all17 for all SoccerNet classes):
+       - If the window contains any selected events, ask the binary prompt for each one.
+       - Otherwise, check each selected label (or use --neg-window-protocol open for a single choice).
   4) Compute metrics:
        - Table 2: class-average and overall Recall, Precision and F1 for the 14 paper classes.
        - Event Recall@δ: fraction of GT events that are mentioned within ±δ seconds.
@@ -59,7 +57,7 @@ from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from threading import local
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Collection, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from tqdm import tqdm  # type: ignore
@@ -101,9 +99,11 @@ PAPER_MAIN_EVENT_LABELS: Tuple[str, ...] = (
 DEFAULT_NEG_WINDOW_BINARY_LABELS = PAPER_MAIN_EVENT_LABELS
 NEGATIVE_WINDOW_BINARY_LABELS = DEFAULT_NEG_WINDOW_BINARY_LABELS  # Existing public name.
 
-# Window construction and the legacy diagnostics still use all 17 labels in their original order.
+# Keep the full vocabulary for parsing archived judgments and for the shared ASR helpers.
 KEY_EVENT_LABELS: List[str] = sorted((*PAPER_MAIN_EVENT_LABELS, "Clearance", "Kick-off", "Throw-in"))
 KEY_EVENT_LABEL_SET: set[str] = set(KEY_EVENT_LABELS)
+EVAL_LABEL_SETS = {"paper14": PAPER_MAIN_EVENT_LABELS, "all17": tuple(KEY_EVENT_LABELS)}
+DEFAULT_EVAL_LABEL_SET = "paper14"
 BACKGROUND_LABELS: set[str] = {"Background", "Negative"}
 AVG_LABEL_CANDIDATES: List[str] = list(KEY_EVENT_LABELS)
 
@@ -154,7 +154,7 @@ Does this window indicate that ONE of the following SoccerNet key events happene
 - Provide short evidence (quote or rationale). If "Background", evidence can be empty.
 
 Return strict JSON only:
-{"event_label":"<one of the 17 labels or Background>","evidence":"<short quote or rationale>"}
+{"event_label":"<one of the {{NUM_LABELS}} labels or Background>","evidence":"<short quote or rationale>"}
 """.strip()
 
 
@@ -464,6 +464,7 @@ def _postprocess_open_judge(
     *,
     judge: JudgeLabelResult,
     window_text: str,
+    labels: Sequence[str] = KEY_EVENT_LABELS,
 ) -> JudgeLabelResult:
     label = canonicalize_event_label(judge.event_label)
     evidence = _strip_wrapping_quotes(judge.evidence)
@@ -476,7 +477,7 @@ def _postprocess_open_judge(
             postprocessed=normalized or bool(evidence),
             postprocess_reason="normalized_to_background" if (normalized or bool(evidence)) else "",
         )
-    if label not in KEY_EVENT_LABEL_SET:
+    if label not in labels:
         return JudgeLabelResult(
             event_label="Background",
             evidence="",
@@ -523,10 +524,6 @@ def _http_post_json(
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         with urllib.request.urlopen(req, timeout=timeout_s) as f:
             return json.loads(f.read().decode("utf-8"))
-
-
-def _event_label_bullets() -> str:
-    return "\n".join([f"- {label}" for label in KEY_EVENT_LABELS])
 
 
 def call_qwen3_judge_binary(
@@ -576,10 +573,15 @@ def call_qwen3_judge_open(
     api_key: Optional[str],
     model: str,
     window_text: str,
+    labels: Sequence[str] = KEY_EVENT_LABELS,
     max_retries: int = 3,
     timeout_s: float = 60.0,
 ) -> JudgeLabelResult:
-    prompt = OPEN_USER_PROMPT.replace("{{COMMENTARY_TEXT}}", window_text).replace("{{EVENT_LABEL_LIST}}", _event_label_bullets())
+    prompt = (
+        OPEN_USER_PROMPT.replace("{{EVENT_LABEL_LIST}}", "\n".join(f"- {label}" for label in labels))
+        .replace("{{NUM_LABELS}}", str(len(labels)))
+        .replace("{{COMMENTARY_TEXT}}", window_text)
+    )
     payload: Dict[str, Any] = {
         "model": model,
         "messages": [
@@ -600,7 +602,7 @@ def call_qwen3_judge_open(
                 raise ValueError(f"Unparseable judge response: {content!r}")
             event_label, evidence = parsed
             judge = JudgeLabelResult(event_label=event_label, evidence=evidence, raw_response=str(content))
-            return _postprocess_open_judge(judge=judge, window_text=window_text)
+            return _postprocess_open_judge(judge=judge, window_text=window_text, labels=labels)
         except Exception as e:
             last_err = e
             if attempt < max_retries - 1:
@@ -617,15 +619,11 @@ def call_qwen3_judge_negative_window(
     model: str,
     window_text: str,
     protocol: str = DEFAULT_NEG_WINDOW_PROTOCOL,
+    labels: Optional[Sequence[str]] = None,
     max_retries: int = 3,
     timeout_s: float = 60.0,
 ) -> JudgeLabelResult:
-    """
-    Negative-window judging protocol.
-
-    - protocol="open": legacy open-set (17-way + Background).
-    - protocol="binary3": run binary entailment checks for `NEGATIVE_WINDOW_BINARY_LABELS`; if all not_happened -> Background.
-    """
+    """Judge the selected labels, retaining the original ASR defaults when omitted."""
 
     protocol = (protocol or "").strip().lower()
     if protocol not in NEG_WINDOW_PROTOCOL_CHOICES:
@@ -637,12 +635,15 @@ def call_qwen3_judge_negative_window(
             api_key=api_key,
             model=model,
             window_text=window_text,
+            labels=KEY_EVENT_LABELS if labels is None else labels,
             max_retries=max_retries,
             timeout_s=timeout_s,
         )
 
+    if labels is None:
+        labels = NEGATIVE_WINDOW_BINARY_LABELS
     binary_results: Dict[str, JudgeResult] = {}
-    for label in NEGATIVE_WINDOW_BINARY_LABELS:
+    for label in labels:
         binary_results[label] = call_qwen3_judge_binary(
             api_url=api_url,
             api_key=api_key,
@@ -657,7 +658,7 @@ def call_qwen3_judge_negative_window(
     raw = json.dumps(
         {
             "protocol": "binary3",
-            "binary_labels": list(NEGATIVE_WINDOW_BINARY_LABELS),
+            "binary_labels": list(labels),
             "results": {label: asdict(res) for label, res in binary_results.items()},
         },
         ensure_ascii=False,
@@ -1218,8 +1219,8 @@ def compute_otm_offsets_for_window(
     return out
 
 
-def key_events_only(events: Sequence[EventRef]) -> List[EventRef]:
-    return [ev for ev in events if ev.label_raw in KEY_EVENT_LABEL_SET]
+def key_events_only(events: Sequence[EventRef], labels: Collection[str] = KEY_EVENT_LABEL_SET) -> List[EventRef]:
+    return [ev for ev in events if ev.label_raw in labels]
 
 
 def events_in_interval(events: Sequence[EventRef], *, start: float, end: float) -> List[EventRef]:
@@ -1237,6 +1238,7 @@ def count_total_and_done_sliding(
     visible_only: bool,
     include_background: bool,
     include_unknown_labels: bool,
+    eval_labels: Sequence[str] = PAPER_MAIN_EVENT_LABELS,
 ) -> Tuple[int, int]:
     processed = set(processed_keys)
     total = 0
@@ -1258,7 +1260,8 @@ def count_total_and_done_sliding(
                 visible_only=visible_only,
                 include_background=include_background,
                 include_unknown_labels=include_unknown_labels,
-            )
+            ),
+            labels=eval_labels,
         )
         try:
             segments = load_commentary_segments_from_vtt(infer_file)
@@ -1338,8 +1341,10 @@ def compute_sliding_window_metrics(
     visible_only: bool,
     include_background: bool,
     include_unknown_labels: bool,
+    eval_labels: Sequence[str] = KEY_EVENT_LABELS,
 ) -> Dict[str, Any]:
-    # Aggregate predictions per window.
+    # A saved run may contain extra binary events and multi-label negative predictions.
+    label_set = set(eval_labels)
     window_meta: Dict[str, Tuple[str, float, float]] = {}
     pred_labels_by_window: Dict[str, set[str]] = defaultdict(set)
     open_window_keys: set[str] = set()
@@ -1359,7 +1364,7 @@ def compute_sliding_window_metrics(
         if not isinstance(start, (int, float)) or not isinstance(end, (int, float)):
             continue
         window_meta[window_key] = (infer_file, float(start), float(end))
-        pred_labels_by_window[window_key].update(_row_predicted_labels(row))
+        pred_labels_by_window[window_key].update(_row_predicted_labels(row) & label_set)
         if row.get("task") == "open":
             open_window_keys.add(window_key)
 
@@ -1401,7 +1406,7 @@ def compute_sliding_window_metrics(
     grace_labels: set[str] = set()
     for label in review_grace_labels:
         canon = canonicalize_event_label(label)
-        if canon:
+        if canon in label_set:
             grace_labels.add(canon)
 
     for infer_file in vtt_files:
@@ -1421,14 +1426,11 @@ def compute_sliding_window_metrics(
                 visible_only=visible_only,
                 include_background=include_background,
                 include_unknown_labels=include_unknown_labels,
-            )
+            ),
+            labels=label_set,
         )
 
-        events_by_label: Dict[str, List[float]] = defaultdict(list)
-        for ev in events:
-            events_by_label[ev.label_raw].append(float(ev.position_sec))
-        for label in list(events_by_label.keys()):
-            events_by_label[label].sort()
+        events_by_label = build_events_by_label(events)
 
         win_list = windows_by_file.get(str(infer_file), [])
 
@@ -1515,7 +1517,7 @@ def compute_sliding_window_metrics(
 
     per_label: Dict[str, Any] = {}
     macro_labels: List[str] = []
-    for label in KEY_EVENT_LABELS:
+    for label in eval_labels:
         tot = int(per_label_total.get(label, 0))
         rec = int(per_label_recalled.get(label, 0))
         if tot > 0:
@@ -1563,11 +1565,11 @@ def compute_sliding_window_metrics(
     macro_temporal_precision = 0.0
     macro_temporal_f1 = 0.0
     macro_precision_labels: List[str] = [
-        label for label in KEY_EVENT_LABELS if int(pred_mentions_by_label.get(label, 0)) > 0
+        label for label in eval_labels if int(pred_mentions_by_label.get(label, 0)) > 0
     ]
     macro_f1_labels: List[str] = [
         label
-        for label in KEY_EVENT_LABELS
+        for label in eval_labels
         if int(per_label_total.get(label, 0)) > 0 or int(pred_mentions_by_label.get(label, 0)) > 0
     ]
     if macro_labels:
@@ -1662,7 +1664,9 @@ def evaluate_one_model(
     max_files: Optional[int],
     dry_run: bool,
     resummarize_only: bool = False,
+    eval_label_set: str = DEFAULT_EVAL_LABEL_SET,
 ):
+    eval_labels = EVAL_LABEL_SETS[eval_label_set]
     model_out_dir = out_dir / model_dir_name
     out_jsonl = model_out_dir / "sliding_window_event_mentions.jsonl"
     out_summary = model_out_dir / "sliding_window_event_mentions_summary.json"
@@ -1678,8 +1682,9 @@ def evaluate_one_model(
         "visible_only": bool(visible_only),
         "include_background": bool(include_background),
         "include_unknown_labels": bool(include_unknown_labels),
+        "eval_label_set": eval_label_set,
         "neg_window_protocol": str(neg_window_protocol),
-        "neg_window_binary_labels": list(NEGATIVE_WINDOW_BINARY_LABELS),
+        "neg_window_binary_labels": list(eval_labels),
     }
 
     if resummarize_only:
@@ -1691,7 +1696,11 @@ def evaluate_one_model(
             if len(existing) < saved.get("done_samples", 0):
                 raise ValueError(f"Fewer saved judgments than in {out_summary}")
             config.update(saved)
-            config.update(infer_root=str(infer_root), labels_root=str(labels_root), model_dir=model_dir_name)
+            # The CLI controls which labels to score, not the last summary written for this cache.
+            config.update(
+                infer_root=str(infer_root), labels_root=str(labels_root),
+                model_dir=model_dir_name, eval_label_set=eval_label_set,
+            )
         config.setdefault("total_samples", len(existing))
         vtt_files = sorted({Path(row["infer_file"]) for row in existing.values()})
         for infer_file in vtt_files:
@@ -1712,6 +1721,9 @@ def evaluate_one_model(
         return None
 
     existing = read_existing_jsonl(out_jsonl)
+    # A change of label set can turn an event window into a negative window (or vice versa).
+    if any(row.get("eval_label_set") != eval_label_set for row in existing.values()):
+        raise ValueError(f"{out_jsonl} uses a legacy or different label set; use --resummarize-only or a new --out-dir")
     processed_keys = set(existing.keys())
 
     total_samples, done_samples = count_total_and_done_sliding(
@@ -1724,6 +1736,7 @@ def evaluate_one_model(
         visible_only=visible_only,
         include_background=include_background,
         include_unknown_labels=include_unknown_labels,
+        eval_labels=eval_labels,
     )
 
     pbar = None
@@ -1747,7 +1760,7 @@ def evaluate_one_model(
     grace_label_set: set[str] = set()
     for label in review_grace_labels:
         canon = canonicalize_event_label(label)
-        if canon in KEY_EVENT_LABEL_SET:
+        if canon in eval_labels:
             grace_label_set.add(canon)
 
     events_by_label_cache: Dict[Tuple[str, int], Dict[str, List[float]]] = {}
@@ -1786,7 +1799,8 @@ def evaluate_one_model(
                 visible_only=visible_only,
                 include_background=include_background,
                 include_unknown_labels=include_unknown_labels,
-            )
+            ),
+            labels=eval_labels,
         )
         built = build_events_by_label(events)
         events_by_label_cache[key] = built
@@ -1817,6 +1831,7 @@ def evaluate_one_model(
             row["otm_nearest_gt"] = offsets
 
     def consume_and_write_row(row: Dict[str, Any]):
+        row["eval_label_set"] = eval_label_set
         append_jsonl(out_jsonl, row)
         existing[row["sample_key"]] = row
         processed_keys.add(row["sample_key"])
@@ -1866,7 +1881,8 @@ def evaluate_one_model(
                     visible_only=visible_only,
                     include_background=include_background,
                     include_unknown_labels=include_unknown_labels,
-                )
+                ),
+                labels=eval_labels,
             )
             events_by_label_cache[(str(label_path), int(half))] = build_events_by_label(events)
             try:
@@ -2052,6 +2068,7 @@ def evaluate_one_model(
                                 model=judge_model,
                                 window_text=window_text,
                                 protocol=neg_window_protocol,
+                                labels=eval_labels,
                                 max_retries=max_retries,
                                 timeout_s=request_timeout_s,
                             )
@@ -2078,6 +2095,7 @@ def evaluate_one_model(
                         model=judge_model,
                         window_text=window_text,
                         protocol=neg_window_protocol,
+                        labels=eval_labels,
                         max_retries=max_retries,
                         timeout_s=request_timeout_s,
                     )
@@ -2132,6 +2150,7 @@ def summarize_sliding_window_results(
         visible_only=config["visible_only"],
         include_background=config["include_background"],
         include_unknown_labels=config["include_unknown_labels"],
+        eval_labels=EVAL_LABEL_SETS[config["eval_label_set"]],
     )
     summary = {
         "schema_version": SCHEMA_VERSION,
@@ -2206,11 +2225,17 @@ def main():
     parser.add_argument("--include-background", default=True, help='Include background labels (e.g., "Background"/"Negative")')
     parser.add_argument("--include-unknown-labels", action="store_true", help="Include labels beyond the predefined key-event label set")
     parser.add_argument(
+        "--eval-label-set",
+        choices=tuple(EVAL_LABEL_SETS),
+        default=DEFAULT_EVAL_LABEL_SET,
+        help="Evaluate the 14 Table 2 classes (default: %(default)s) or all 17 SoccerNet classes (all17).",
+    )
+    parser.add_argument(
         "--neg-window-protocol",
         type=str,
         default=DEFAULT_NEG_WINDOW_PROTOCOL,
         choices=list(NEG_WINDOW_PROTOCOL_CHOICES),
-        help='Negative-window judging protocol: "binary3" (binary entailment over configured labels) or "open" (legacy 17-way open-set).',
+        help='Check each selected label ("binary3") or choose one selected label or Background ("open").',
     )
     parser.add_argument("--num-workers", type=int, default=128, help="Parallel workers for judge calls")
     parser.add_argument("--api-url", type=str, default=os.environ.get("QWEN_API_URL", "http://localhost:8000/v1/chat/completions"))
@@ -2268,6 +2293,7 @@ def main():
                 labels_root=args.labels_root,
                 out_dir=args.out_dir,
                 model_dir_name=model_name,
+                eval_label_set=args.eval_label_set,
                 neg_window_protocol=str(args.neg_window_protocol),
                 judge_api_url=args.api_url,
                 judge_api_key=args.api_key,
@@ -2300,6 +2326,7 @@ def main():
                 labels_root=args.labels_root,
                 out_dir=args.out_dir,
                 model_dir_name=model_name,
+                eval_label_set=args.eval_label_set,
                 neg_window_protocol=str(args.neg_window_protocol),
                 judge_api_url=args.api_url,
                 judge_api_key=args.api_key,
@@ -2328,6 +2355,7 @@ def main():
                 {
                     "model_dir": s.get("config", {}).get("model_dir"),
                     "infer_root": s.get("config", {}).get("infer_root"),
+                    "eval_label_set": s["config"]["eval_label_set"],
                     "total_events": s.get("overall", {}).get("total_events"),
                     "event_recall@delta": s.get("overall", {}).get("event_recall@delta"),
                     "false_positive_rate": s.get("overall", {}).get("false_positive_rate"),
