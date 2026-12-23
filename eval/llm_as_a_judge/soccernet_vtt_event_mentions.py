@@ -234,15 +234,15 @@ def compute_paper_table2_metrics(
     per_label: Mapping[str, Mapping[str, Any]],
     labels: Sequence[str] = PAPER_MAIN_EVENT_LABELS,
 ) -> Dict[str, Any]:
-    """Reproduce Table 2 from the v1 per-label event and negative-window mention counts."""
+    """Compute Table 2 from either the original or the compact Table 2 per-label counts."""
     details: Dict[str, Dict[str, Any]] = {}
     recalls, precisions, f1s = [], [], []
     for label in labels:
         row = per_label.get(label, {})
         total = int(row.get("total_events", 0))
         recalled = int(row.get("recalled_events", 0))
-        off = int(row.get("fp_off_mentions_in_neg_windows", 0))
-        absent = int(row.get("fp_abs_mentions_in_neg_windows", 0))
+        off = int(row.get("fp_off_mentions_in_neg_windows", row.get("fp_off_mentions", 0)))
+        absent = int(row.get("fp_abs_mentions_in_neg_windows", row.get("fp_abs_mentions", 0)))
         # The numerator is recalled GT events, not TP mentions in negative windows.
         predicted = recalled + off + absent
         recall = recalled / total if total else 0.0
@@ -1024,6 +1024,16 @@ def read_existing_jsonl(jsonl_path: Path, *, strict: bool = False) -> Dict[str, 
                 if strict:
                     raise ValueError(f"Incompatible judge record at {jsonl_path}:{number}")
                 continue
+            if strict:
+                window = row.get("window")
+                if (
+                    not row.get("infer_file") or not row.get("window_key")
+                    or row.get("task") not in ("binary", "open")
+                    or not isinstance(row.get("judge"), dict)
+                    or not isinstance(window, dict)
+                    or not all(isinstance(window.get(k), (int, float)) for k in ("start_sec", "end_sec"))
+                ):
+                    raise ValueError(f"Incomplete judge record at {jsonl_path}:{number}")
             existing[sample_key] = row
     if strict and not existing:
         raise ValueError(f"No saved judgments in {jsonl_path}")
@@ -1677,7 +1687,7 @@ def evaluate_one_model(
         # Keep the original judge, settings and sample counts. Replaying must
         # never submit work, synthesize missing judgments or append to the cache.
         if out_summary.is_file():
-            saved = json.loads(out_summary.read_text(encoding="utf-8"))["config"]
+            saved = json.loads(out_summary.read_text(encoding="utf-8")).get("config", {})
             if len(existing) < saved.get("done_samples", 0):
                 raise ValueError(f"Fewer saved judgments than in {out_summary}")
             config.update(saved)
@@ -1689,7 +1699,8 @@ def evaluate_one_model(
                 raise ValueError(f"Cannot identify match half for {infer_file}")
             # Fail before overwriting a good summary if the labels are unavailable.
             label_path = label_file_for_infer(infer_file, infer_root, labels_root)
-            load_label_json(str(label_path))
+            if not isinstance(load_label_json(str(label_path)).get("annotations"), list):
+                raise ValueError(f"Missing SoccerNet annotations in {label_path}")
         return summarize_sliding_window_results(
             vtt_files=vtt_files, rows_by_sample_key=existing, config=config,
             out_jsonl=out_jsonl, out_summary=out_summary,
