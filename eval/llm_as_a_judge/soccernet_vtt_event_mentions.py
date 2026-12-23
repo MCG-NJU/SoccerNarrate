@@ -10,9 +10,10 @@ What it does:
   3) For each window:
        - If the window contains >=1 SoccerNet key event, ask the original binary prompt
          for each event label in that window: did this event happen NOW in this window?
-       - If the window contains no key events, use a negative-window protocol (default: binary entailment for Goal/Foul/Substitution).
+       - If the window contains no key events, use binary entailment for the 14 Table 2 classes by default.
          (Optional legacy: 17-way open-set + Background via --neg-window-protocol open.)
   4) Compute metrics:
+       - Table 2: class-average and overall Recall, Precision and F1 for the 14 paper classes.
        - Event Recall@δ: fraction of GT events that are mentioned within ±δ seconds.
        - False Positive Rate: fraction of negative windows that mention an unmatched event (±δ).
        - Absolute Hallucination Rate (AHR) vs Off-timing Mention Rate (OMR) split for negative-window false positives.
@@ -58,7 +59,7 @@ from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from threading import local
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 try:
     from tqdm import tqdm  # type: ignore
@@ -80,35 +81,8 @@ DEFAULT_LABEL_ROOT = Path("/path/to/SoccerNet/SoccerNet-label/raw_annos")
 _REQUESTS_LOCAL = local()
 
 
-KEY_EVENT_LABELS: List[str] = [
-    "Ball out of play",
-    "Clearance",
-    "Corner",
-    "Direct free-kick",
-    "Foul",
-    "Goal",
-    "Indirect free-kick",
-    "Kick-off",
-    "Offside",
-    "Penalty",
-    "Red card",
-    "Shots off target",
-    "Shots on target",
-    "Substitution",
-    "Throw-in",
-    "Yellow card",
-    "Yellow->red card",
-]
-KEY_EVENT_LABEL_SET: set[str] = set(KEY_EVENT_LABELS)
-BACKGROUND_LABELS: set[str] = {"Background", "Negative"}
-
-# Candidate label list for averaging (macro/micro). Default: all 17 key-event classes.
-AVG_LABEL_CANDIDATES: List[str] = list(KEY_EVENT_LABELS)
-
-SCHEMA_VERSION = "sliding_window_v5_neg8_review2m"
-
-# Chosen from `results_human/event_mentioned.json` (high recalled_events, excluding low-salience restart/out labels).
-NEGATIVE_WINDOW_BINARY_LABELS: Tuple[str, ...] = (
+# Preserve the original negative-window query order, including Ball out of play.
+PAPER_MAIN_EVENT_LABELS: Tuple[str, ...] = (
     "Corner",
     "Direct free-kick",
     "Foul",
@@ -124,6 +98,16 @@ NEGATIVE_WINDOW_BINARY_LABELS: Tuple[str, ...] = (
     "Yellow->red card",
     "Ball out of play",
 )
+DEFAULT_NEG_WINDOW_BINARY_LABELS = PAPER_MAIN_EVENT_LABELS
+NEGATIVE_WINDOW_BINARY_LABELS = DEFAULT_NEG_WINDOW_BINARY_LABELS  # Existing public name.
+
+# Window construction and the legacy diagnostics still use all 17 labels in their original order.
+KEY_EVENT_LABELS: List[str] = sorted((*PAPER_MAIN_EVENT_LABELS, "Clearance", "Kick-off", "Throw-in"))
+KEY_EVENT_LABEL_SET: set[str] = set(KEY_EVENT_LABELS)
+BACKGROUND_LABELS: set[str] = {"Background", "Negative"}
+AVG_LABEL_CANDIDATES: List[str] = list(KEY_EVENT_LABELS)
+
+SCHEMA_VERSION = "sliding_window_v5_neg8_review2m"
 
 # Treat mentions within this window *after* the last same-label GT event as "review/commentary" (not a false positive).
 REVIEW_GRACE_SECONDS_DEFAULT = 0.0
@@ -244,6 +228,72 @@ def f1_from_precision_recall(precision: float, recall: float) -> float:
     if denom <= 0.0:
         return 0.0
     return float(2.0 * float(precision) * float(recall) / denom)
+
+
+def compute_paper_table2_metrics(
+    per_label: Mapping[str, Mapping[str, Any]],
+    labels: Sequence[str] = PAPER_MAIN_EVENT_LABELS,
+) -> Dict[str, Any]:
+    """Reproduce Table 2 from the v1 per-label event and negative-window mention counts."""
+    details: Dict[str, Dict[str, Any]] = {}
+    recalls, precisions, f1s = [], [], []
+    for label in labels:
+        row = per_label.get(label, {})
+        total = int(row.get("total_events", 0))
+        recalled = int(row.get("recalled_events", 0))
+        off = int(row.get("fp_off_mentions_in_neg_windows", 0))
+        absent = int(row.get("fp_abs_mentions_in_neg_windows", 0))
+        # The numerator is recalled GT events, not TP mentions in negative windows.
+        predicted = recalled + off + absent
+        recall = recalled / total if total else 0.0
+        precision = recalled / predicted if predicted else 0.0
+        f1 = f1_from_precision_recall(precision, recall)
+        details[label] = {
+            "total_events": total,
+            "recalled_events": recalled,
+            "fp_off_mentions": off,
+            "fp_abs_mentions": absent,
+            "recall": recall,
+            "precision": precision,
+            "f1": f1,
+        }
+        # All 14 classes have both denominators in Table 2. On smaller splits
+        # (Table 12), skip undefined ratios, but keep a supported zero-hit F1.
+        if total:
+            recalls.append(recall)
+        if predicted:
+            precisions.append(precision)
+        if total and predicted:
+            f1s.append(f1)
+
+    count_fields = ("total_events", "recalled_events", "fp_off_mentions", "fp_abs_mentions")
+    totals = {field: sum(row[field] for row in details.values()) for field in count_fields}
+    recalled = totals["recalled_events"]
+    predicted = recalled + totals["fp_off_mentions"] + totals["fp_abs_mentions"]
+    recall = recalled / totals["total_events"] if totals["total_events"] else 0.0
+    precision = recalled / predicted if predicted else 0.0
+    return {
+        "labels": list(labels),
+        "num_labels": len(labels),
+        **totals,
+        "recall_class": sum(recalls) / len(recalls) if recalls else 0.0,
+        "recall_overall": recall,
+        "precision_class": sum(precisions) / len(precisions) if precisions else 0.0,
+        "precision_overall": precision,
+        "f1_class": sum(f1s) / len(f1s) if f1s else 0.0,
+        "f1_overall": f1_from_precision_recall(precision, recall),
+        "per_label": details,
+    }
+
+
+def format_table2_summary(metrics: Mapping[str, Any]) -> str:
+    def pair(metric: str) -> str:
+        return f"{100 * metrics[metric + '_class']:.1f}/{100 * metrics[metric + '_overall']:.1f}"
+
+    return (
+        f"table2_{metrics['num_labels']}: R(class/overall)={pair('recall')} "
+        f"P(class/overall)={pair('precision')} F1(class/overall)={pair('f1')} (%)"
+    )
 
 
 _WS_RE_CANON = re.compile(r"\s+")
@@ -954,24 +1004,29 @@ def make_sample_key_event(*, window_key: str, event_key: str) -> str:
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
 
-def read_existing_jsonl(jsonl_path: Path) -> Dict[str, Dict[str, Any]]:
+def read_existing_jsonl(jsonl_path: Path, *, strict: bool = False) -> Dict[str, Dict[str, Any]]:
     existing: Dict[str, Dict[str, Any]] = {}
-    if not jsonl_path.exists():
+    if not strict and not jsonl_path.exists():
         return existing
     with jsonl_path.open("r", encoding="utf-8") as f:
-        for line in f:
+        for number, line in enumerate(f, 1):
             line = line.strip()
             if not line:
                 continue
             try:
                 row = json.loads(line)
-            except Exception:
+            except ValueError as exc:
+                if strict:
+                    raise ValueError(f"Invalid JSON at {jsonl_path}:{number}") from exc
                 continue
-            if row.get("schema_version") != SCHEMA_VERSION:
+            sample_key = row.get("sample_key") if isinstance(row, dict) else None
+            if not isinstance(sample_key, str) or not sample_key or row.get("schema_version") != SCHEMA_VERSION:
+                if strict:
+                    raise ValueError(f"Incompatible judge record at {jsonl_path}:{number}")
                 continue
-            sample_key = row.get("sample_key")
-            if isinstance(sample_key, str) and sample_key:
-                existing[sample_key] = row
+            existing[sample_key] = row
+    if strict and not existing:
+        raise ValueError(f"No saved judgments in {jsonl_path}")
     return existing
 
 
@@ -1569,6 +1624,7 @@ def compute_sliding_window_metrics(
             "temporal_f1": float(macro_temporal_f1),
         },
         "per_label": per_label,
+        "paper_table2": compute_paper_table2_metrics(per_label),
     }
 
 
@@ -1595,15 +1651,54 @@ def evaluate_one_model(
     max_retries: int,
     max_files: Optional[int],
     dry_run: bool,
+    resummarize_only: bool = False,
 ):
+    model_out_dir = out_dir / model_dir_name
+    out_jsonl = model_out_dir / "sliding_window_event_mentions.jsonl"
+    out_summary = model_out_dir / "sliding_window_event_mentions_summary.json"
+    config = {
+        "infer_root": str(infer_root),
+        "labels_root": str(labels_root),
+        "model_dir": model_dir_name,
+        "window_seconds": float(window_seconds),
+        "stride_seconds": float(stride_seconds),
+        "delta_seconds": float(delta_seconds),
+        "review_grace_seconds": float(review_grace_seconds),
+        "review_grace_labels": list(review_grace_labels),
+        "visible_only": bool(visible_only),
+        "include_background": bool(include_background),
+        "include_unknown_labels": bool(include_unknown_labels),
+        "neg_window_protocol": str(neg_window_protocol),
+        "neg_window_binary_labels": list(NEGATIVE_WINDOW_BINARY_LABELS),
+    }
+
+    if resummarize_only:
+        existing = read_existing_jsonl(out_jsonl, strict=True)
+        # Keep the original judge, settings and sample counts. Replaying must
+        # never submit work, synthesize missing judgments or append to the cache.
+        if out_summary.is_file():
+            saved = json.loads(out_summary.read_text(encoding="utf-8"))["config"]
+            if len(existing) < saved.get("done_samples", 0):
+                raise ValueError(f"Fewer saved judgments than in {out_summary}")
+            config.update(saved)
+            config.update(infer_root=str(infer_root), labels_root=str(labels_root), model_dir=model_dir_name)
+        config.setdefault("total_samples", len(existing))
+        vtt_files = sorted({Path(row["infer_file"]) for row in existing.values()})
+        for infer_file in vtt_files:
+            if half_from_filename(infer_file.name) is None:
+                raise ValueError(f"Cannot identify match half for {infer_file}")
+            # Fail before overwriting a good summary if the labels are unavailable.
+            label_path = label_file_for_infer(infer_file, infer_root, labels_root)
+            load_label_json(str(label_path))
+        return summarize_sliding_window_results(
+            vtt_files=vtt_files, rows_by_sample_key=existing, config=config,
+            out_jsonl=out_jsonl, out_summary=out_summary,
+        )
+
     vtt_files = iter_vtt_files(infer_root, max_files=max_files)
     if not vtt_files:
         print(f"[skip] no vtt files under: {infer_root}")
         return None
-
-    model_out_dir = out_dir / model_dir_name
-    out_jsonl = model_out_dir / "sliding_window_event_mentions.jsonl"
-    out_summary = model_out_dir / "sliding_window_event_mentions_summary.json"
 
     existing = read_existing_jsonl(out_jsonl)
     processed_keys = set(existing.keys())
@@ -1990,53 +2085,55 @@ def evaluate_one_model(
         if executor is not None:
             executor.shutdown(wait=True)
 
+    config.update(
+        judge_api_url=str(judge_api_url),
+        judge_model=str(judge_model),
+        dry_run=bool(dry_run),
+        num_workers=int(num_workers),
+        request_timeout_s=float(request_timeout_s),
+        max_retries=int(max_retries),
+        error_samples=int(error_samples),
+        total_samples=int(total_samples),
+    )
+    return summarize_sliding_window_results(
+        vtt_files=vtt_files, rows_by_sample_key=existing, config=config,
+        out_jsonl=out_jsonl, out_summary=out_summary,
+    )
+
+
+def summarize_sliding_window_results(
+    *,
+    vtt_files: Sequence[Path],
+    rows_by_sample_key: Dict[str, Dict[str, Any]],
+    config: Dict[str, Any],
+    out_jsonl: Path,
+    out_summary: Path,
+) -> Dict[str, Any]:
+    """Score and report live and cached judgments through the same code path."""
     metrics = compute_sliding_window_metrics(
         vtt_files=vtt_files,
-        infer_root=infer_root,
-        labels_root=labels_root,
-        rows_by_sample_key=existing,
-        delta_seconds=float(delta_seconds),
-        review_grace_seconds=float(review_grace_seconds),
-        review_grace_labels=list(review_grace_labels),
-        visible_only=visible_only,
-        include_background=include_background,
-        include_unknown_labels=include_unknown_labels,
+        infer_root=Path(config["infer_root"]),
+        labels_root=Path(config["labels_root"]),
+        rows_by_sample_key=rows_by_sample_key,
+        delta_seconds=config["delta_seconds"],
+        review_grace_seconds=config["review_grace_seconds"],
+        review_grace_labels=config["review_grace_labels"],
+        visible_only=config["visible_only"],
+        include_background=config["include_background"],
+        include_unknown_labels=config["include_unknown_labels"],
     )
     summary = {
         "schema_version": SCHEMA_VERSION,
-        "config": {
-            "infer_root": str(infer_root),
-            "labels_root": str(labels_root),
-            "model_dir": model_dir_name,
-            "window_seconds": float(window_seconds),
-            "stride_seconds": float(stride_seconds),
-            "delta_seconds": float(delta_seconds),
-            "review_grace_seconds": float(review_grace_seconds),
-            "review_grace_labels": list(review_grace_labels),
-            "visible_only": bool(visible_only),
-            "include_background": bool(include_background),
-            "include_unknown_labels": bool(include_unknown_labels),
-            "neg_window_protocol": str(neg_window_protocol),
-            "neg_window_binary_labels": list(NEGATIVE_WINDOW_BINARY_LABELS),
-            "judge_api_url": str(judge_api_url),
-            "judge_model": str(judge_model),
-            "dry_run": bool(dry_run),
-            "num_workers": int(num_workers),
-            "request_timeout_s": float(request_timeout_s),
-            "max_retries": int(max_retries),
-            "error_samples": int(error_samples),
-            "total_samples": int(total_samples),
-            "done_samples": int(len(existing)),
-        },
+        "config": {**config, "done_samples": len(rows_by_sample_key)},
         **metrics,
     }
 
     out_summary.parent.mkdir(parents=True, exist_ok=True)
     out_summary.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(
-        f"[done] model={model_dir_name} "
+        f"[done] model={config['model_dir']} "
         f"events={summary['overall']['total_events']} "
-        f"recall@{float(delta_seconds):g}={summary['overall']['event_recall@delta']:.4f} "
+        f"recall@{config['delta_seconds']:g}={summary['overall']['event_recall@delta']:.4f} "
         f"fpr={summary['overall']['false_positive_rate']:.4f} "
         f"ahr={summary['overall'].get('absolute_hallucination_rate', 0.0):.4f} "
         f"omr={summary['overall'].get('off_timing_mention_rate', 0.0):.4f} "
@@ -2045,6 +2142,7 @@ def evaluate_one_model(
         f"f1_on={summary['overall'].get('temporal_f1', 0.0):.4f} "
         f"jsonl={out_jsonl} summary={out_summary}"
     )
+    print(format_table2_summary(summary["paper_table2"]))
     return summary
 
 
@@ -2084,7 +2182,7 @@ def main():
         "--review-grace-seconds",
         type=float,
         default=REVIEW_GRACE_SECONDS_DEFAULT,
-        help="If a predicted label is mentioned within this many seconds after the last same-label GT event, do not count it as a false positive (default: 120).",
+        help="Grace period after a same-label GT event for the legacy negative-window FPR (default: %(default)s).",
     )
     parser.add_argument(
         "--review-grace-labels",
@@ -2111,9 +2209,17 @@ def main():
     parser.add_argument("--max-retries", type=int, default=3)
     parser.add_argument("--out-dir", type=Path, default=Path("eval/llm_as_a_judge/results"))
     parser.add_argument("--max-files", type=int, default=None, help="Max VTT files to process (debug)")
-    parser.add_argument("--dry-run", action="store_true", help="Do not call judge; write dummy results")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Do not call judge; write dummy results")
+    mode.add_argument(
+        "--resummarize-only",
+        action="store_true",
+        help="Rebuild summaries and index from the saved JSONL and SoccerNet labels without calling the judge.",
+    )
     args = parser.parse_args()
 
+    if args.resummarize_only and args.max_files is not None:
+        parser.error("--resummarize-only uses the entire saved run; omit --max-files")
     if args.window_seconds <= 0:
         raise ValueError("--window-seconds must be > 0")
     if args.stride_seconds <= 0:
@@ -2168,6 +2274,7 @@ def main():
                 max_retries=int(args.max_retries),
                 max_files=args.max_files,
                 dry_run=bool(args.dry_run),
+                resummarize_only=args.resummarize_only,
             )
             if summary:
                 summaries.append(summary)
@@ -2199,6 +2306,7 @@ def main():
                 max_retries=int(args.max_retries),
                 max_files=args.max_files,
                 dry_run=bool(args.dry_run),
+                resummarize_only=args.resummarize_only,
             )
             if summary:
                 summaries.append(summary)
@@ -2224,6 +2332,7 @@ def main():
                     "macro_avg_faithfulness_precision": s.get("macro_avg", {}).get("faithfulness_precision"),
                     "macro_avg_temporal_precision": s.get("macro_avg", {}).get("temporal_precision"),
                     "macro_avg_temporal_f1": s.get("macro_avg", {}).get("temporal_f1"),
+                    "paper_table2": s["paper_table2"],
                 }
                 for s in summaries
             ]

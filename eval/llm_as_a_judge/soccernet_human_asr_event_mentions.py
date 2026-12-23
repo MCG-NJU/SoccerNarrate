@@ -13,8 +13,9 @@ This script:
   1) Loads ASR segments (start/end/text) from the JSON files.
   2) Slides windows across the half (default window=30s, stride=15s).
   3) If a window contains >=1 GT key event, asks the binary judge prompt per event label.
-     If a window contains no GT key event, uses a negative-window protocol (default: binary entailment for a small label set).
+     If a window contains no GT key event, uses binary entailment for the 14 Table 2 classes by default.
   4) Computes:
+     - Table 2 class-average and overall Recall, Precision and F1
      - Event Recall@δ (match GT event time to predicted window within ±δ seconds)
      - False Positive Rate (negative windows that mention an unmatched event)
      - Absolute Hallucination Rate (AHR) vs Off-timing Mention Rate (OMR) split for negative-window false positives
@@ -689,6 +690,7 @@ def evaluate_human_asr(
         f"p_on={summary['overall'].get('temporal_precision', 0.0):.4f} "
         f"jsonl={out_jsonl} summary={out_summary}"
     )
+    print(shared.format_table2_summary(summary["paper_table2"]))
     return summary
 
 
@@ -724,8 +726,8 @@ def main() -> None:
     parser.add_argument(
         "--review-grace-seconds",
         type=float,
-        default=float(getattr(shared, "REVIEW_GRACE_SECONDS_DEFAULT", 120.0)),
-        help="If a predicted label is mentioned within this many seconds after the last same-label GT event, do not count it as a false positive (default: 120).",
+        default=shared.REVIEW_GRACE_SECONDS_DEFAULT,
+        help="Grace period after a same-label GT event for the legacy negative-window FPR (default: %(default)s).",
     )
     parser.add_argument(
         "--review-grace-labels",
